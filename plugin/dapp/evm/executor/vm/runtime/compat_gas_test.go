@@ -9,10 +9,12 @@ package runtime
 // legacy Berlin table) and the tx-start warm set are covered here too.
 
 import (
+	"math"
 	"math/big"
 	"strings"
 	"testing"
 
+	"github.com/33cn/chain33/common/address"
 	ctypes "github.com/33cn/chain33/types"
 	vmcommon "github.com/33cn/plugin/plugin/dapp/evm/executor/vm/common"
 	"github.com/33cn/plugin/plugin/dapp/evm/executor/vm/params"
@@ -127,7 +129,7 @@ func TestEVMCompatCallVariantColdSurcharge(t *testing.T) {
 	gas, err := wrapped(env.evm, contract, stack, NewMemory(), 0)
 	require.NoError(t, err)
 	require.True(t, called)
-	require.Equal(t, uint64(1_000+params.ColdAccountAccessCostEIP2929-params.WarmStorageReadCostEIP2929), gas)
+	require.Equal(t, 1_000+params.ColdAccountAccessCostEIP2929-params.WarmStorageReadCostEIP2929, gas)
 	require.Equal(t, uint64(100_000), contract.Gas, "the temporary cold deduction is added back")
 
 	gas, err = wrapped(env.evm, contract, stack, NewMemory(), 0)
@@ -310,12 +312,83 @@ func TestEVMCompatCreateInitcodeMetering(t *testing.T) {
 	returnStack(stack)
 }
 
-func TestEVMCompatSelfdestructRefundRemoved(t *testing.T) {
+// fundExecAccount credits the address in the evm exec account, the balance path
+// MemoryStateDB.GetBalance uses when ethMapFromExecutor is not "coins".
+func fundExecAccount(env *gapEnv, account vmcommon.Address, amount int64) {
+	execAddr := address.ExecAddress(env.cfg.ExecName(evmtypes.ExecutorName))
+	env.coins.SaveExecAccount(execAddr, &ctypes.Account{Addr: account.String(), Balance: amount})
+}
+
+func TestEVMCompatSelfdestructGas(t *testing.T) {
 	env := newCompatGasEnv(t, true)
-	gas, err := gasSelfdestructEIP3529(env.evm, newGasContract(addr(0x40), 100_000), newGasStack(0), NewMemory(), 0)
+	contractAddr := addr(0x40)
+	env.deploy(contractAddr, addr(0x01), []byte{0x00})
+	contract := newGasContract(contractAddr, 100_000)
+
+	// Cold beneficiary, empty, zero balance: only the cold surcharge.
+	beneficiary := addr(0x41)
+	stack := newGasStack(0x41)
+	defer returnStack(stack)
+	gas, err := gasSelfdestructEIP3529(env.evm, contract, stack, NewMemory(), 0)
+	require.NoError(t, err)
+	require.Equal(t, params.ColdAccountAccessCostEIP2929, gas)
+	require.True(t, env.mdb.AddressInAccessList(beneficiary.String()), "the beneficiary becomes warm")
+
+	// Same beneficiary: warm adds no surcharge (the warm cost is in the 5000 constant).
+	gas, err = gasSelfdestructEIP3529(env.evm, contract, stack, NewMemory(), 0)
 	require.NoError(t, err)
 	require.Zero(t, gas)
 	require.Zero(t, env.mdb.GetRefund(), "EIP-3529 removes the SELFDESTRUCT refund")
+
+	// A non-zero balance paid to an empty beneficiary creates the account: 25000 extra.
+	fundExecAccount(env, contractAddr, 1000)
+	stack = newGasStack(0x42)
+	defer returnStack(stack)
+	gas, err = gasSelfdestructEIP3529(env.evm, contract, stack, NewMemory(), 0)
+	require.NoError(t, err)
+	require.Equal(t, params.ColdAccountAccessCostEIP2929+params.CreateBySelfdestructGas, gas)
+
+	// A beneficiary that already holds a balance is not EIP-161 empty, so the payout does
+	// not create an account and the 25000 is not charged (chain33's Exist would say false).
+	fundExecAccount(env, addr(0x43), 7)
+	stack = newGasStack(0x43)
+	defer returnStack(stack)
+	gas, err = gasSelfdestructEIP3529(env.evm, contract, stack, NewMemory(), 0)
+	require.NoError(t, err)
+	require.Equal(t, params.ColdAccountAccessCostEIP2929, gas)
+}
+
+func TestEVMCompatSelfdestructInstructionSet(t *testing.T) {
+	on := newCompatGasEnv(t, true)
+	selfdestruct := on.evm.Interpreter.cfg.JumpTable[SELFDESTRUCT]
+	require.Equal(t, params.SelfdestructGasEIP150, selfdestruct.constantGas)
+
+	off := newCompatGasEnv(t, false)
+	require.Zero(t, off.evm.Interpreter.cfg.JumpTable[SELFDESTRUCT].constantGas,
+		"fork off keeps the legacy zero base")
+}
+
+func TestEVMCompatCreateRejectsNonceOverflow(t *testing.T) {
+	t.Run("fork on", func(t *testing.T) {
+		env := newCompatGasEnv(t, true)
+		caller := addr(0x50)
+		env.deploy(caller, addr(0x01), []byte{0x00})
+		env.mdb.SetNonce(caller.String(), math.MaxUint64)
+
+		_, _, leftOverGas, err := env.evm.Create(AccountRef(caller), addr(0x51), []byte{0x00}, 100_000, "evm.test", "test", 0)
+		require.ErrorIs(t, err, ErrNonceUintOverflow)
+		require.Equal(t, uint64(100_000), leftOverGas, "the CREATE fails before consuming gas")
+		require.Equal(t, uint64(math.MaxUint64), env.mdb.GetNonce(caller.String()), "the nonce is not wrapped")
+	})
+	t.Run("fork off", func(t *testing.T) {
+		env := newCompatGasEnv(t, false)
+		caller := addr(0x52)
+		env.deploy(caller, addr(0x01), []byte{0x00})
+		env.mdb.SetNonce(caller.String(), math.MaxUint64)
+
+		_, _, _, err := env.evm.Create(AccountRef(caller), addr(0x53), []byte{0x00}, 100_000, "evm.test", "test", 0)
+		require.NoError(t, err, "the legacy path keeps its behaviour")
+	})
 }
 
 func TestEVMCompatRefundRevertsInReverseOrder(t *testing.T) {

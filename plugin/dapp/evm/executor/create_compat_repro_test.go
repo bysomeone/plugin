@@ -420,6 +420,34 @@ func TestFailedCreateRollsBackValueWithTransferRevert(t *testing.T) {
 	}
 }
 
+// With ForkEVMCompat on but ForkEVMTransferRevert off, the transfer happens before the
+// snapshot, so the value attached to a failed CREATE is not rolled back. Both forks must be
+// enabled for the value to return to the factory.
+func TestFailedCreateKeepsValueWithoutTransferRevert(t *testing.T) {
+	cfg := newTestConfig(t)
+	enableEVMCompat(cfg)
+	cfg.SetDappFork("evm", evmtypes.ForkEVMTransferRevert, evmCompatForkHeight)
+	exec := newTestExecutor(t, cfg, 0)
+
+	factoryAddr := deployContract(t, cfg, exec, factoryCreateWithValueBytecode)
+	fundAddr(t, exec, factoryAddr, 1000)
+	before := exec.mStateDB.GetBalance(factoryAddr)
+
+	r, _, err := callRet(t, cfg, exec, factoryAddr)
+	if err != nil || r == nil || r.Ty != ctypes.ExecOk {
+		t.Fatalf("call factory: err=%v ty=%d", err, r.GetTy())
+	}
+	applyReceiptKV(t, exec, r)
+
+	if after := exec.mStateDB.GetBalance(factoryAddr); after != before-1 {
+		t.Fatalf("factory balance %d -> %d, want %d (the value stays with the failed child)", before, after, before-1)
+	}
+	child := ethCreateAddress(t, factoryAddr, 1)
+	if bal := exec.mStateDB.GetBalance(vcomm.BytesToAddress(child.Bytes()).String()); bal != 1 {
+		t.Fatalf("failed create address holds %d coins, want 1", bal)
+	}
+}
+
 // receiptRet extracts the EVM return data from a receipt.
 func receiptRet(t *testing.T, r *ctypes.Receipt) (*evmtypes.ReceiptEVMContract, []byte) {
 	t.Helper()

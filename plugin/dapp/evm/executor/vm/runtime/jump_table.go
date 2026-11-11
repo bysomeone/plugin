@@ -152,8 +152,17 @@ func newEVMCompatInstructionSet() JumpTable {
 	instructionSet[CREATE].dynamicGas = gasCreateEip3860
 	instructionSet[CREATE2].dynamicGas = gasCreate2Eip3860
 
-	// EIP-3529 removes the SELFDESTRUCT refund.
-	instructionSet[SELFDESTRUCT].dynamicGas = gasSelfdestructEIP3529
+	// EIP-2929/3529: SELFDESTRUCT pays the 5000 base as constant gas, the cold beneficiary
+	// surcharge and the empty-beneficiary creation charge dynamically, and refunds nothing.
+	instructionSet[SELFDESTRUCT] = &operation{
+		execute:     opSuicide,
+		constantGas: params.SelfdestructGasEIP150,
+		dynamicGas:  gasSelfdestructEIP3529,
+		minStack:    minStack(1, 0),
+		maxStack:    maxStack(1, 0),
+		halts:       true,
+		writes:      true,
+	}
 
 	instructionSet[PUSH0] = &operation{
 		execute:     opPush0,

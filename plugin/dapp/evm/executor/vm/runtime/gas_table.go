@@ -317,9 +317,34 @@ func gasCreate2Eip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, 
 	return gas, nil
 }
 
-// gasSelfdestructEIP3529 removes the SELFDESTRUCT refund (EIP-3529).
+// gasSelfdestructEIP3529 charges the dynamic part of SELFDESTRUCT under EIP-2929 and drops
+// the EIP-3529 refund. The 5000 base cost is the operation's constant gas.
+//
+// The beneficiary is charged COLD_ACCOUNT_ACCESS_COST when it is cold; the warm case adds
+// nothing (the warm cost is already part of the 5000 base). If the beneficiary is EIP-161
+// empty and the self-destructing account carries a non-zero balance, CREATE_BY_SELFDESTRUCT
+// (25000) is charged because the payout creates the beneficiary account.
+//
+// chain33's StateDB.Exist only reports an account with code or (under ForkEVMCompat) a
+// non-zero nonce; a balance-only account does not exist there, so Exist is not EIP-161
+// emptiness. Empty() checks code, nonce and balance, the same inputs geth's Empty uses, and
+// it is the condition under which the payout from opSuicide creates a new coins account.
+// chain33 has no storage root, so storage does not affect emptiness (EIP-161 ignores it too).
+// The balance tested is the executing account's (contract.Address()), the same account whose
+// balance opSuicide reads before paying it out.
 func gasSelfdestructEIP3529(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
-	return 0, nil
+	var (
+		gas         uint64
+		beneficiary = common.Uint256ToAddress(stack.peek()).String()
+	)
+	if !evm.StateDB.AddressInAccessList(beneficiary) {
+		evm.StateDB.AddAddressToAccessList(beneficiary)
+		gas = params.ColdAccountAccessCostEIP2929
+	}
+	if evm.StateDB.Empty(beneficiary) && evm.StateDB.GetBalance(contract.Address().String()) != 0 {
+		gas += params.CreateBySelfdestructGas
+	}
+	return gas, nil
 }
 
 // 0. If *gasleft* is less than or equal to 2300, fail the current call.

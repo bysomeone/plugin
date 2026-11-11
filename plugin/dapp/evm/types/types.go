@@ -70,15 +70,17 @@ const (
 	//   - internal CREATE/CREATE2: address from the executing account and its nonce, nonce
 	//     increment persisted, address collision check, EIP-150 63/64 gas;
 	//   - opcodes PUSH0, BASEFEE, MCOPY, TLOAD/TSTORE;
-	//   - gas: EIP-2200/2929/3529 (net SSTORE metering, cold/warm access, refund cap,
-	//     SELFDESTRUCT refund removed) and refunds actually applied to the used gas;
+	//   - gas: EIP-2200/2929/3529 (net SSTORE metering; cold/warm account and slot access,
+	//     including SELFDESTRUCT's cold-beneficiary and empty-beneficiary charges; refund
+	//     cap; SELFDESTRUCT refund removed) and refunds actually applied to the used gas;
 	//   - EIP-3860 initcode size limit and per-word metering for CREATE/CREATE2 and
 	//     creation transactions.
 	// Contracts created before the fork have no nonce record (treated as 0), so their first
 	// post-fork internal CREATE does not match Ethereum exactly; contracts created after the
 	// fork match exactly.
-	// Enable it at the same height as ForkEVMTransferRevert: the latter rolls back the value
-	// attached to a failed CREATE, which this fork alone does not do.
+	// Enable it at the same height as ForkEVMTransferRevert: without it every value transfer
+	// executed inside a reverted frame, not only the value attached to a failed CREATE, stays
+	// in the account cache and can be spent later in the same transaction.
 	ForkEVMCompat = "ForkEVMCompat"
 )
 

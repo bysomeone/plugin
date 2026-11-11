@@ -210,6 +210,8 @@ func (evm *EVM) IsEVMCompat() bool {
 func (evm *EVM) PrepareAccessList(sender, target common.Address) {
 	evm.StateDB.AddAddressToAccessList(sender.String())
 	evm.StateDB.AddAddressToAccessList(target.String())
+	// chain33 has no EVM coinbase: NewEVMContext always leaves Coinbase nil, so EIP-3651
+	// warms nothing in production. The branch stays for callers that supply one.
 	if evm.Coinbase != nil {
 		evm.StateDB.AddAddressToAccessList(evm.Coinbase.String())
 	}
@@ -565,6 +567,11 @@ func (evm *EVM) Create(caller ContractRef, contractAddr common.Address, code []b
 	if evm.IsEVMCompat() {
 		callerAddr := caller.Address()
 		nonce := evm.StateDB.GetNonce(callerAddr.String())
+		// EIP-2681: the nonce cannot exceed math.MaxUint64, so a creator already at the
+		// maximum rejects the CREATE instead of wrapping to zero.
+		if nonce+1 < nonce {
+			return nil, -1, gas, ErrNonceUintOverflow
+		}
 		evm.StateDB.SetNonce(callerAddr.String(), nonce+1)
 
 		// EIP-2929: warm the created address immediately, before the collision check and

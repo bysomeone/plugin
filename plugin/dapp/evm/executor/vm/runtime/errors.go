@@ -18,6 +18,9 @@ var (
 	// ErrMaxInitCodeSizeExceeded is returned when CREATE/CREATE2 or a creation transaction
 	// carries initcode larger than params.MaxInitCodeSize (EIP-3860).
 	ErrMaxInitCodeSizeExceeded = errors.New("max initcode size exceeded")
+	// ErrNonceUintOverflow is returned when a CREATE would increment the creator's nonce
+	// past math.MaxUint64.
+	ErrNonceUintOverflow = errors.New("nonce uint64 overflow")
 )
 
 // ErrStackUnderflow wraps an evm error when the items on the stack less

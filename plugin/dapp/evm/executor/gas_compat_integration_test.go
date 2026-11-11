@@ -95,8 +95,8 @@ func TestEVMCompatGasSloadColdWarm(t *testing.T) {
 	require.Equal(t, int64(params.ColdSloadCostEIP2929-params.SloadGasEIP150), int64(onOnce)-int64(offOnce),
 		"a cold SLOAD costs 2100 instead of 200")
 	// Absolute numbers: 21000 tx gas + PUSH1 (3) + SLOAD + POP (2).
-	require.Equal(t, uint64(21000+3+params.SloadGasEIP150+2), offOnce, "fork off keeps the legacy SLOAD price")
-	require.Equal(t, uint64(21000+3+params.ColdSloadCostEIP2929+2), onOnce, "fork on charges the EIP-2929 cold price")
+	require.Equal(t, 21000+3+params.SloadGasEIP150+2, offOnce, "fork off keeps the legacy SLOAD price")
+	require.Equal(t, 21000+3+params.ColdSloadCostEIP2929+2, onOnce, "fork on charges the EIP-2929 cold price")
 
 	offTwice := runCompatProgram(t, false, compatSloadTwiceCode, nil)
 	onTwice := runCompatProgram(t, true, compatSloadTwiceCode, nil)
@@ -126,8 +126,8 @@ func TestEVMCompatGasSstore(t *testing.T) {
 	onSet := runCompatProgram(t, true, compatSstoreSetCode, nil)
 	require.Equal(t, int64(params.ColdSloadCostEIP2929), int64(onSet)-int64(offSet),
 		"a cold zero-to-non-zero SSTORE adds the 2100 cold surcharge")
-	require.Equal(t, uint64(21000+3+3+params.SstoreSetGas), offSet, "fork off keeps the legacy SSTORE price")
-	require.Equal(t, uint64(21000+3+3+params.ColdSloadCostEIP2929+params.SstoreSetGasEIP2200), onSet,
+	require.Equal(t, 21000+3+3+params.SstoreSetGas, offSet, "fork off keeps the legacy SSTORE price")
+	require.Equal(t, 21000+3+3+params.ColdSloadCostEIP2929+params.SstoreSetGasEIP2200, onSet,
 		"fork on charges the EIP-2929 cold surcharge plus EIP-2200 net metering")
 
 	// Clear a slot that was seeded before the call.
@@ -135,8 +135,8 @@ func TestEVMCompatGasSstore(t *testing.T) {
 	onClear := runCompatProgram(t, true, compatSstoreClearCode, map[uint64]uint64{1: 1})
 	require.Equal(t, int64(params.SstoreClearsScheduleRefundEIP3529), int64(offClear)-int64(onClear),
 		"fork on applies the 4800 EIP-3529 clear refund; fork off ignores refunds")
-	require.Equal(t, uint64(21000+3+3+params.SstoreClearGas), offClear, "fork off ignores the refund entirely")
-	require.Equal(t, uint64(21000+3+3+params.SstoreClearGas-params.SstoreClearsScheduleRefundEIP3529), onClear,
+	require.Equal(t, 21000+3+3+params.SstoreClearGas, offClear, "fork off ignores the refund entirely")
+	require.Equal(t, 21000+3+3+params.SstoreClearGas-params.SstoreClearsScheduleRefundEIP3529, onClear,
 		"fork on removes the 4800 refund from the used gas")
 
 	// Two clears: the refund cap (gasUsed/5) binds and limits the applied refund.
@@ -164,6 +164,48 @@ func makeDeployTxWithCode(cfg *ctypes.Chain33Config, code []byte) *ctypes.Transa
 	}
 	signTx(tx, roleDeployer)
 	return tx
+}
+
+// ForkEVMCompat is registered at MaxHeight: a chain that does not configure it keeps the
+// legacy behaviour, the same as ForkEVMTransferRevert.
+func TestEVMCompatForkOffByDefault(t *testing.T) {
+	cfg := newTestConfig(t)
+	require.Equal(t, int64(ctypes.MaxHeight), cfg.GetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMTransferRevert))
+	require.Equal(t, int64(ctypes.MaxHeight), cfg.GetDappFork(evmtypes.ExecutorName, evmtypes.ForkEVMCompat))
+	require.False(t, cfg.IsDappFork(0, evmtypes.ExecutorName, evmtypes.ForkEVMCompat))
+}
+
+// PUSH20 <beneficiary>; SELFDESTRUCT.
+func selfdestructCode(beneficiary vcomm.Address) []byte {
+	code := []byte{0x73} // PUSH20
+	code = append(code, beneficiary.Bytes()...)
+	return append(code, 0xff) // SELFDESTRUCT
+}
+
+func TestEVMCompatGasSelfdestruct(t *testing.T) {
+	cfg := newCompatGasTestConfig(t, true)
+	// The sender is warmed at transaction start (EIP-2929), so it is the warm beneficiary.
+	sender := vcomm.StringToAddress(addrFromRole(cfg, roleLegitUser))
+	require.NotNil(t, sender)
+	cold := vcomm.BytesToAddress([]byte{0x99})
+	require.NotEqual(t, *sender, cold)
+
+	coldCode := selfdestructCode(cold)
+	offCold := runCompatProgram(t, false, coldCode, nil)
+	onCold := runCompatProgram(t, true, coldCode, nil)
+	require.Equal(t, params.TxGas+3, offCold, "fork off: PUSH20 only, SELFDESTRUCT has no base cost")
+
+	warmCode := selfdestructCode(*sender)
+	offWarm := runCompatProgram(t, false, warmCode, nil)
+	onWarm := runCompatProgram(t, true, warmCode, nil)
+	require.Equal(t, params.TxGas+3, offWarm)
+
+	require.Equal(t, params.TxGas+3+params.SelfdestructGasEIP150+params.ColdAccountAccessCostEIP2929, onCold,
+		"fork on charges the 5000 base and the 2600 cold beneficiary surcharge")
+	require.Equal(t, params.TxGas+3+params.SelfdestructGasEIP150, onWarm,
+		"a warm beneficiary adds no surcharge")
+	require.Equal(t, params.ColdAccountAccessCostEIP2929, onCold-onWarm,
+		"the cold-warm difference is 2600")
 }
 
 func TestEVMCompatEIP3860CreationTransaction(t *testing.T) {
@@ -198,4 +240,36 @@ func TestEVMCompatEIP3860CreationTransaction(t *testing.T) {
 	}
 	require.Equal(t, int64(wordGas), int64(used(true))-int64(used(false)),
 		"creation transactions charge InitCodeWordGas per 32-byte word")
+}
+
+// EIP-3860 on creation transactions is gated by ForkEVMCompat, not by ForkIntrinsicGas:
+// a chain that enables only the compatibility fork must still reject oversized initcode
+// and pay the per-word charge.
+func TestEVMCompatEIP3860WithoutIntrinsicGas(t *testing.T) {
+	newCfg := func(compat bool) *ctypes.Chain33Config {
+		cfg := newCompatGasTestConfig(t, compat)
+		cfg.SetDappFork(evmtypes.ExecutorName, evmtypes.ForkIntrinsicGas, ctypes.MaxHeight)
+		require.False(t, cfg.IsDappFork(0, evmtypes.ExecutorName, evmtypes.ForkIntrinsicGas))
+		return cfg
+	}
+
+	initcode := wrapInit([]byte{0x00})
+	wordGas := params.InitCodeWordGas * ((uint64(len(initcode)) + 31) / 32)
+	used := func(compat bool) uint64 {
+		cfg := newCfg(compat)
+		exec := newTestExecutor(t, cfg, 0)
+		receipt, err := exec.Exec(makeDeployTxWithCode(cfg, initcode), 0)
+		require.NoError(t, err)
+		require.Equal(t, int32(ctypes.ExecOk), receipt.GetTy())
+		return receiptUsedGas(t, receipt)
+	}
+	require.Equal(t, int64(wordGas), int64(used(true))-int64(used(false)),
+		"the per-word charge still applies with ForkIntrinsicGas off")
+
+	cfg := newCfg(true)
+	exec := newTestExecutor(t, cfg, 0)
+	tooLarge := make([]byte, params.MaxInitCodeSize+1)
+	receipt, err := exec.Exec(makeDeployTxWithCode(cfg, tooLarge), 0)
+	require.ErrorIs(t, err, runtime.ErrMaxInitCodeSizeExceeded)
+	require.Nil(t, receipt)
 }

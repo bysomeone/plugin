@@ -69,9 +69,19 @@ func (evm *EVMExecutor) innerExec(msg *common.Message, txHash []byte, sigType in
 	//coins转账，para数据作为备注交易
 	isTransferNote := strings.Compare(msg.To().String(), execAddr) != 0 && !env.StateDB.Exist(msg.To().String()) && len(msg.Para()) > 0 && msg.Value() != 0
 	var gas uint64
+	isEVMCompat := env.IsEVMCompat()
 	if evm.GetAPI().GetConfig().IsDappFork(evm.GetHeight(), "evm", evmtypes.ForkIntrinsicGas) {
 		//加上固有消费的gas
-		gas, err = intrinsicGas(msg, isCreate, true, env.IsEVMCompat())
+		gas, err = intrinsicGas(msg, isCreate, true, isEVMCompat)
+		if err != nil {
+			return nil, err
+		}
+	} else if isCreate && isEVMCompat {
+		// EIP-3860 applies to creation transactions whenever ForkEVMCompat is on, even when
+		// ForkIntrinsicGas is not: otherwise the top level would accept initcode that the
+		// CREATE/CREATE2 opcodes reject. Only the initcode portion is charged here because
+		// the fixed transaction gas belongs to ForkIntrinsicGas.
+		gas, err = eip3860InitcodeGas(msg.Data())
 		if err != nil {
 			return nil, err
 		}
@@ -276,9 +286,18 @@ func intrinsicGas(msg *common.Message, isContractCreation bool, isEIP2028 bool, 
 	} else {
 		data = msg.Para()
 	}
-	// EIP-3860: creation transactions reject initcode above MaxInitCodeSize.
-	if isContractCreation && isEVMCompat && len(data) > params.MaxInitCodeSize {
-		return 0, runtime.ErrMaxInitCodeSizeExceeded
+	// EIP-3860: creation transactions reject initcode above MaxInitCodeSize and pay
+	// InitCodeWordGas per 32-byte word. Kept here so the intrinsic charge stays in one place;
+	// innerExec calls eip3860InitcodeGas directly when ForkIntrinsicGas is off.
+	var (
+		initcodeGas uint64
+		err         error
+	)
+	if isContractCreation && isEVMCompat {
+		initcodeGas, err = eip3860InitcodeGas(data)
+		if err != nil {
+			return 0, err
+		}
 	}
 	// Set the starting gas for the raw transaction
 	var gas uint64
@@ -313,11 +332,18 @@ func intrinsicGas(msg *common.Message, isContractCreation bool, isEIP2028 bool, 
 		gas += z * params.TxDataZeroGas
 	}
 	// EIP-3860: 2 gas per 32-byte word of initcode.
-	if isContractCreation && isEVMCompat {
-		gas += params.InitCodeWordGas * ((uint64(len(data)) + 31) / 32)
-	}
+	gas += initcodeGas
 
 	return gas, nil
+}
+
+// eip3860InitcodeGas enforces the EIP-3860 initcode size limit and returns the per-word
+// charge for a creation transaction's initcode.
+func eip3860InitcodeGas(data []byte) (uint64, error) {
+	if len(data) > params.MaxInitCodeSize {
+		return 0, runtime.ErrMaxInitCodeSizeExceeded
+	}
+	return params.InitCodeWordGas * ((uint64(len(data)) + 31) / 32), nil
 }
 
 // CheckInit 检查是否初始化数据库
