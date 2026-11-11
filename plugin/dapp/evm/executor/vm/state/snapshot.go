@@ -33,6 +33,16 @@ type Snapshot struct {
 	id      int
 	entries []DataChange
 	statedb *MemoryStateDB
+	// transientSlots holds the (account, key) pairs already recorded in this frame. Only the
+	// first TSTORE of a slot is appended, so its prevalue is the value at frame entry and a
+	// revert restores the right value whichever order the entries are unwound in.
+	transientSlots map[transientSlot]struct{}
+}
+
+// transientSlot identifies a transient storage slot within one snapshot frame.
+type transientSlot struct {
+	account string
+	key     common.Hash
 }
 
 // GetID 获取ID
@@ -47,8 +57,11 @@ func (ver *Snapshot) revert() error {
 	}
 	// The interface contract requires undoing changes in reverse creation order. Applying two
 	// writes to the same slot forward would restore the intermediate value instead of the
-	// pre-frame one. Legacy behaviour is kept before ForkEVMTransferRevert.
-	if ver.statedb != nil && ver.statedb.isForkActive(evmtypes.ForkEVMTransferRevert) {
+	// pre-frame one. ForkEVMCompat applies the refund counter, which has the same ordering
+	// requirement, so it enables reverse order even when ForkEVMTransferRevert is separate.
+	// Legacy behaviour is kept with both forks off.
+	if ver.statedb != nil && (ver.statedb.isForkActive(evmtypes.ForkEVMTransferRevert) ||
+		ver.statedb.isForkActive(evmtypes.ForkEVMCompat)) {
 		for i := len(ver.entries) - 1; i >= 0; i-- {
 			if err := ver.entries[i].revert(ver.statedb); err != nil {
 				return err
@@ -128,6 +141,26 @@ type (
 
 	// 存储状态变更事件
 	storageChange struct {
+		baseChange
+		account       string
+		key, prevalue common.Hash
+	}
+
+	// EIP-2929 热访问集合的地址新增事件，回滚时移除
+	accessListAddAccountChange struct {
+		baseChange
+		account string
+	}
+
+	// EIP-2929 热访问集合的槽新增事件，回滚时移除
+	accessListAddSlotChange struct {
+		baseChange
+		account string
+		key     common.Hash
+	}
+
+	// 临时存储（EIP-1153）变更事件，回滚时恢复旧值；不写入状态数据库
+	transientStorageChange struct {
 		baseChange
 		account       string
 		key, prevalue common.Hash
@@ -304,6 +337,30 @@ func (ch storageChange) revert(mdb *MemoryStateDB) error {
 	if acc != nil {
 		acc.SetState(ch.key, ch.prevalue)
 	}
+	return nil
+}
+
+// 热访问集合的回滚：集合只新增不修改，按事件删除即可，与回滚顺序无关。
+func (ch accessListAddAccountChange) revert(mdb *MemoryStateDB) error {
+	delete(mdb.accessListAddresses, ch.account)
+	return nil
+}
+
+func (ch accessListAddSlotChange) revert(mdb *MemoryStateDB) error {
+	if slots := mdb.accessListSlots[ch.account]; slots != nil {
+		delete(slots, ch.key)
+	}
+	return nil
+}
+
+// 临时存储的回滚：恢复写之前的旧值（零值等价于未写入）
+func (ch transientStorageChange) revert(mdb *MemoryStateDB) error {
+	mdb.writeTransientState(ch.account, ch.key, ch.prevalue)
+	return nil
+}
+
+// 临时存储不落库，因此没有数据变更需要提交
+func (ch transientStorageChange) getData(mdb *MemoryStateDB) []*types.KeyValue {
 	return nil
 }
 

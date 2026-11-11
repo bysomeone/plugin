@@ -204,6 +204,23 @@ func (evm *EVM) IsEVMCompat() bool {
 		evm.cfg.IsDappFork(evm.BlockNumber.Int64(), evmtypes.ExecutorName, evmtypes.ForkEVMCompat)
 }
 
+// PrepareAccessList seeds the EIP-2929 warm set for a transaction: sender, target (the
+// created contract for a creation transaction), coinbase (EIP-3651) and all precompiles.
+// The caller must have called StateDB.Prepare first, which clears the per-transaction set.
+func (evm *EVM) PrepareAccessList(sender, target common.Address) {
+	evm.StateDB.AddAddressToAccessList(sender.String())
+	evm.StateDB.AddAddressToAccessList(target.String())
+	if evm.Coinbase != nil {
+		evm.StateDB.AddAddressToAccessList(evm.Coinbase.String())
+	}
+	for addr := range PrecompiledContractsBerlin {
+		evm.StateDB.AddAddressToAccessList(addr.ToAddress().String())
+	}
+	for addr := range CustomizePrecompiledContracts {
+		evm.StateDB.AddAddressToAccessList(addr.ToAddress().String())
+	}
+}
+
 // 封装合约的各种调用逻辑中通用的预检查逻辑
 func (evm *EVM) preCheck(caller ContractRef, value uint64) (pass bool, err error) {
 	// 检查调用深度是否合法
@@ -549,6 +566,10 @@ func (evm *EVM) Create(caller ContractRef, contractAddr common.Address, code []b
 		callerAddr := caller.Address()
 		nonce := evm.StateDB.GetNonce(callerAddr.String())
 		evm.StateDB.SetNonce(callerAddr.String(), nonce+1)
+
+		// EIP-2929: warm the created address immediately, before the collision check and
+		// before taking the create snapshot, so a failed create keeps it warm.
+		evm.StateDB.AddAddressToAccessList(contractAddr.String())
 
 		if evm.StateDB.GetNonce(contractAddr.String()) != 0 || evm.StateDB.GetCodeSize(contractAddr.String()) > 0 {
 			log.Error("evm contract address collision", "caller", callerAddr.String(), "contractAddr", contractAddr.String())

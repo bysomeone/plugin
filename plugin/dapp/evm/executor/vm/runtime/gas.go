@@ -12,6 +12,10 @@ const (
 	GasMidStep     uint64 = 8
 	GasSlowStep    uint64 = 10
 	GasExtStep     uint64 = 20
+	// GasTransientStorage is the flat cost of TLOAD/TSTORE (EIP-1153).
+	GasTransientStorage uint64 = 100
+	// GasMcopyWord is the per-word cost of MCOPY (EIP-5656).
+	GasMcopyWord uint64 = 3
 )
 
 // callGas returns the actual gas cost of the call.

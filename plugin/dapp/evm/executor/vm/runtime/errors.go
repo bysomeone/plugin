@@ -12,6 +12,12 @@ var (
 	ErrOutOfGas          = errors.New("out of gas")
 	ErrExecutionReverted = errors.New("execution reverted")
 	ErrGasUintOverflow   = errors.New("gas uint64 overflow")
+	// ErrSstoreSentry is returned by EIP-2200 net SSTORE metering when gasleft is at most
+	// SSTORE_SENTRY_GAS (2300).
+	ErrSstoreSentry = errors.New("not enough gas for reentrancy sentry")
+	// ErrMaxInitCodeSizeExceeded is returned when CREATE/CREATE2 or a creation transaction
+	// carries initcode larger than params.MaxInitCodeSize (EIP-3860).
+	ErrMaxInitCodeSizeExceeded = errors.New("max initcode size exceeded")
 )
 
 // ErrStackUnderflow wraps an evm error when the items on the stack less

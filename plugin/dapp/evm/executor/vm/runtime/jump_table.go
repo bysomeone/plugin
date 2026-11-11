@@ -52,10 +52,144 @@ var (
 	constantinopleInstructionSet   = newConstantinopleInstructionSet()
 	istanbulInstructionSet         = newIstanbulInstructionSet()
 	berlinInstructionSet           = newBerlinInstructionSet()
+	evmCompatInstructionSet        = newEVMCompatInstructionSet()
 )
 
 // JumpTable contains the EVM opcodes supported at a given fork.
 type JumpTable [256]*operation
+
+// newEVMCompatInstructionSet returns the instructions enabled by ForkEVMCompat:
+//   - the Berlin set extended with PUSH0 (EIP-3855), BASEFEE (EIP-3198), MCOPY (EIP-5656),
+//     TLOAD/TSTORE (EIP-1153);
+//   - EIP-2929 cold/warm account and slot access;
+//   - EIP-2200 net-metered SSTORE with EIP-3529 refunds;
+//   - EIP-3860 initcode metering and size limit on CREATE/CREATE2.
+func newEVMCompatInstructionSet() JumpTable {
+	instructionSet := newBerlinInstructionSet()
+
+	// EIP-2929: the warm cost is the constant portion, the cold-warm difference is dynamic.
+	instructionSet[BALANCE] = &operation{
+		execute:     opBalance,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasEIP2929AccountCheck,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+	instructionSet[EXTCODESIZE] = &operation{
+		execute:     opExtCodeSize,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasEIP2929AccountCheck,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+	instructionSet[EXTCODEHASH] = &operation{
+		execute:     opExtCodeHash,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasEIP2929AccountCheck,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+	instructionSet[EXTCODECOPY] = &operation{
+		execute:     opExtCodeCopy,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasExtCodeCopyEIP2929,
+		minStack:    minStack(4, 0),
+		maxStack:    maxStack(4, 0),
+		memorySize:  memoryExtCodeCopy,
+	}
+	instructionSet[SLOAD] = &operation{
+		execute:     opSload,
+		constantGas: 0,
+		dynamicGas:  gasSLoadEIP2929,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+	instructionSet[SSTORE] = &operation{
+		execute:    opSstore,
+		dynamicGas: gasSStoreEIP3529,
+		minStack:   minStack(2, 0),
+		maxStack:   maxStack(2, 0),
+		writes:     true,
+	}
+	instructionSet[CALL] = &operation{
+		execute:     opCall,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasCallEIP2929,
+		minStack:    minStack(7, 1),
+		maxStack:    maxStack(7, 1),
+		memorySize:  memoryCall,
+		returns:     true,
+	}
+	instructionSet[CALLCODE] = &operation{
+		execute:     opCallCode,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasCallCodeEIP2929,
+		minStack:    minStack(7, 1),
+		maxStack:    maxStack(7, 1),
+		memorySize:  memoryCall,
+		returns:     true,
+	}
+	instructionSet[DELEGATECALL] = &operation{
+		execute:     opDelegateCall,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasDelegateCallEIP2929,
+		minStack:    minStack(6, 1),
+		maxStack:    maxStack(6, 1),
+		memorySize:  memoryDelegateCall,
+		returns:     true,
+	}
+	instructionSet[STATICCALL] = &operation{
+		execute:     opStaticCall,
+		constantGas: params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasStaticCallEIP2929,
+		minStack:    minStack(6, 1),
+		maxStack:    maxStack(6, 1),
+		memorySize:  memoryStaticCall,
+		returns:     true,
+	}
+
+	// EIP-3860 initcode metering on CREATE/CREATE2.
+	instructionSet[CREATE].dynamicGas = gasCreateEip3860
+	instructionSet[CREATE2].dynamicGas = gasCreate2Eip3860
+
+	// EIP-3529 removes the SELFDESTRUCT refund.
+	instructionSet[SELFDESTRUCT].dynamicGas = gasSelfdestructEIP3529
+
+	instructionSet[PUSH0] = &operation{
+		execute:     opPush0,
+		constantGas: GasQuickStep,
+		minStack:    minStack(0, 1),
+		maxStack:    maxStack(0, 1),
+	}
+	instructionSet[BASEFEE] = &operation{
+		execute:     opBaseFee,
+		constantGas: GasQuickStep,
+		minStack:    minStack(0, 1),
+		maxStack:    maxStack(0, 1),
+	}
+	instructionSet[MCOPY] = &operation{
+		execute:     opMcopy,
+		constantGas: GasFastestStep,
+		dynamicGas:  gasMcopy,
+		minStack:    minStack(3, 0),
+		maxStack:    maxStack(3, 0),
+		memorySize:  memoryMcopy,
+	}
+	instructionSet[TLOAD] = &operation{
+		execute:     opTload,
+		constantGas: GasTransientStorage,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+	instructionSet[TSTORE] = &operation{
+		execute:     opTstore,
+		constantGas: GasTransientStorage,
+		minStack:    minStack(2, 0),
+		maxStack:    maxStack(2, 0),
+		writes:      true,
+	}
+	return instructionSet
+}
 
 // newBerlinInstructionSet returns the frontier, homestead, byzantium,
 // contantinople, istanbul, petersburg and berlin instructions.

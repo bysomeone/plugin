@@ -44,13 +44,30 @@ type EVMStateDB interface {
 
 	// AddRefund 合约Gas奖励回馈
 	AddRefund(uint64)
+	// SubRefund 扣减合约Gas奖励回馈
+	SubRefund(uint64)
 	// GetRefund 获取合约Gas奖励
 	GetRefund() uint64
 
 	// GetState 获取合约状态数据
 	GetState(string, common.Hash) common.Hash
+	// GetCommittedState 获取本交易内该存储槽第一次修改前的值（EIP-2200 original value）
+	GetCommittedState(string, common.Hash) common.Hash
 	// SetState 设置合约状态数据
 	SetState(string, common.Hash, common.Hash)
+
+	// AddAddressToAccessList 将地址加入 EIP-2929 热访问集合
+	AddAddressToAccessList(string)
+	// AddressInAccessList 判断地址是否已在 EIP-2929 热访问集合中
+	AddressInAccessList(string) bool
+	// AddSlotToAccessList 将（地址，槽）加入 EIP-2929 热访问集合
+	AddSlotToAccessList(string, common.Hash)
+	// SlotInAccessList 判断（地址，槽）是否已在 EIP-2929 热访问集合中
+	SlotInAccessList(string, common.Hash) (addressPresent bool, slotPresent bool)
+	// GetTransientState 获取临时存储数据；生命周期为一个交易，不写入状态数据库
+	GetTransientState(string, common.Hash) common.Hash
+	// SetTransientState 设置临时存储数据；生命周期为一个交易，不写入状态数据库
+	SetTransientState(string, common.Hash, common.Hash)
 
 	// Suicide 合约自销毁
 	Suicide(string) bool

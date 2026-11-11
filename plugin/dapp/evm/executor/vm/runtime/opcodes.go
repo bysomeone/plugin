@@ -92,6 +92,7 @@ func initMap() {
 		GASLIMIT:    "GASLIMIT",
 		CHAINID:     "CHAINID",
 		SELFBALANCE: "SELFBALANCE",
+		BASEFEE:     "BASEFEE",
 
 		// 0x50 range - 'storage' and execution
 		POP: "POP",
@@ -108,12 +109,12 @@ func initMap() {
 		MSIZE:    "MSIZE",
 		GAS:      "GAS",
 		JUMPDEST: "JUMPDEST",
-
-		BEGINSUB:  "BEGINSUB",
-		JUMPSUB:   "JUMPSUB",
-		RETURNSUB: "RETURNSUB",
+		TLOAD:    "TLOAD",
+		TSTORE:   "TSTORE",
+		MCOPY:    "MCOPY",
 
 		// 0x60 range - push
+		PUSH0:  "PUSH0",
 		PUSH1:  "PUSH1",
 		PUSH2:  "PUSH2",
 		PUSH3:  "PUSH3",
@@ -326,6 +327,8 @@ const (
 	CHAINID OpCode = 0x46
 	// SELFBALANCE op
 	SELFBALANCE OpCode = 0x47
+	// BASEFEE op
+	BASEFEE OpCode = 0x48
 )
 
 const (
@@ -353,12 +356,26 @@ const (
 	GAS
 	// JUMPDEST op
 	JUMPDEST
-	// BEGINSUB OP
-	BEGINSUB
-	// RETURNSUB op
-	RETURNSUB
-	// JUMPSUB op
-	JUMPSUB
+	// TLOAD op
+	TLOAD
+	// TSTORE op
+	TSTORE
+	// MCOPY op
+	MCOPY
+)
+
+// EOF jump-subroutine opcodes from an earlier draft. They are not registered in any jump
+// table, and their bytes are TLOAD/TSTORE/MCOPY once ForkEVMCompat is active. BEGINSUB is
+// still referenced by the unused validJumpSubdest helper.
+const (
+	BEGINSUB  OpCode = 0x5c
+	RETURNSUB OpCode = 0x5d
+	JUMPSUB   OpCode = 0x5e
+)
+
+const (
+	// PUSH0 op pushes zero onto the stack (EIP-3855)
+	PUSH0 OpCode = 0x5f
 )
 
 const (

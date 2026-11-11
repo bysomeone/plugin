@@ -68,6 +68,19 @@ type MemoryStateDB struct {
 	// 当前区块高度
 	blockHeight int64
 
+	// 临时存储（EIP-1153），按交易生命周期存在，交易开始（Prepare）时清空，不写入状态数据库
+	transientStorage map[string]map[common.Hash]common.Hash
+
+	// EIP-2929 热访问集合，按交易生命周期存在，交易开始（Prepare）时清空。
+	// accessListAddresses 记录已访问地址（含预编译、tx sender/目标、CREATE 目标）；
+	// accessListSlots 记录已访问存储槽，槽所属地址同时视为已访问。
+	accessListAddresses map[string]struct{}
+	accessListSlots     map[string]map[common.Hash]struct{}
+
+	// originalStorage 记录本交易内每个存储槽在第一次 SSTORE 前的值（EIP-2200 的
+	// original value）。LocalDB 会被 SetState 原地覆盖，无法再作为“交易前值”读取。
+	originalStorage map[string]map[common.Hash]common.Hash
+
 	// 用户保存合约账户的状态数据或合约代码数据有没有发生变更
 	stateDirty map[string]interface{}
 	dataDirty  map[string]interface{}
@@ -98,6 +111,11 @@ func NewMemoryStateDB(StateDB db.KV, LocalDB db.KVDB, CoinsAccount *account.DB, 
 		refund:          0,
 		txIndex:         0,
 		api:             api,
+
+		transientStorage:    make(map[string]map[common.Hash]common.Hash),
+		accessListAddresses: make(map[string]struct{}),
+		accessListSlots:     make(map[string]map[common.Hash]struct{}),
+		originalStorage:     make(map[string]map[common.Hash]common.Hash),
 	}
 	return mdb
 }
@@ -138,6 +156,14 @@ func (mdb *MemoryStateDB) isBlockedAccount(addrs ...string) bool {
 func (mdb *MemoryStateDB) Prepare(txHash common.Hash, txIndex int) {
 	mdb.txHash = txHash
 	mdb.txIndex = txIndex
+	// EIP-1153: transient storage lives only for one transaction.
+	mdb.transientStorage = make(map[string]map[common.Hash]common.Hash)
+	// EIP-2929: the accessed sets are transaction-scoped as well.
+	mdb.accessListAddresses = make(map[string]struct{})
+	mdb.accessListSlots = make(map[string]map[common.Hash]struct{})
+	mdb.originalStorage = make(map[string]map[common.Hash]common.Hash)
+	// EIP-3529: the refund counter is per transaction.
+	mdb.refund = 0
 	log15.Info("MemoryStateDB::Prepare", "txHash", txHash.Hex(), "txIndex", txIndex, "logSize", mdb.logSize)
 }
 
@@ -286,6 +312,17 @@ func (mdb *MemoryStateDB) AddRefund(gas uint64) {
 	mdb.refund += gas
 }
 
+// SubRefund 扣减返还的Gas，用于 EIP-2200/3529 的净值计量
+func (mdb *MemoryStateDB) SubRefund(gas uint64) {
+	if gas > mdb.refund {
+		// 净值计量下不应出现；避免无符号回绕，按0处理并记录。
+		log15.Error("MemoryStateDB::SubRefund underflow", "refund", mdb.refund, "sub", gas)
+		gas = mdb.refund
+	}
+	mdb.addChange(refundChange{baseChange: baseChange{}, prev: mdb.refund})
+	mdb.refund -= gas
+}
+
 // GetRefund 获取奖励
 func (mdb *MemoryStateDB) GetRefund() uint64 {
 	return mdb.refund
@@ -327,6 +364,126 @@ func (mdb *MemoryStateDB) SetState(addr string, key common.Hash, value common.Ha
 			mdb.stateDirty[addr] = true
 		}
 	}
+}
+
+// GetTransientState TLOAD 指令读取临时存储数据
+func (mdb *MemoryStateDB) GetTransientState(addr string, key common.Hash) common.Hash {
+	if mdb.transientStorage == nil {
+		return common.Hash{}
+	}
+	return mdb.transientStorage[addr][key]
+}
+
+// SetTransientState TSTORE 指令写入临时存储数据，并记录变更供快照回滚
+func (mdb *MemoryStateDB) SetTransientState(addr string, key common.Hash, value common.Hash) {
+	if mdb.currentVer != nil {
+		slot := transientSlot{account: addr, key: key}
+		if _, ok := mdb.currentVer.transientSlots[slot]; !ok {
+			if mdb.currentVer.transientSlots == nil {
+				mdb.currentVer.transientSlots = make(map[transientSlot]struct{})
+			}
+			mdb.currentVer.transientSlots[slot] = struct{}{}
+			mdb.addChange(transientStorageChange{
+				baseChange: baseChange{},
+				account:    addr,
+				key:        key,
+				prevalue:   mdb.GetTransientState(addr, key),
+			})
+		}
+	}
+	mdb.writeTransientState(addr, key, value)
+}
+
+// writeTransientState 直接写入临时存储，不记录变更（供快照回滚使用）
+func (mdb *MemoryStateDB) writeTransientState(addr string, key, value common.Hash) {
+	if mdb.transientStorage == nil {
+		mdb.transientStorage = make(map[string]map[common.Hash]common.Hash)
+	}
+	slots := mdb.transientStorage[addr]
+	if slots == nil {
+		slots = make(map[common.Hash]common.Hash)
+		mdb.transientStorage[addr] = slots
+	}
+	slots[key] = value
+}
+
+// GetCommittedState 返回本交易第一次修改该存储槽之前的值，作为 EIP-2200 的 original value。
+// 同一个槽在本交易内第一次被读取时记录，之后固定返回该值。
+func (mdb *MemoryStateDB) GetCommittedState(addr string, key common.Hash) common.Hash {
+	if slots, ok := mdb.originalStorage[addr]; ok {
+		if value, ok := slots[key]; ok {
+			return value
+		}
+	}
+	value := mdb.GetState(addr, key)
+	if mdb.originalStorage == nil {
+		mdb.originalStorage = make(map[string]map[common.Hash]common.Hash)
+	}
+	slots := mdb.originalStorage[addr]
+	if slots == nil {
+		slots = make(map[common.Hash]common.Hash)
+		mdb.originalStorage[addr] = slots
+	}
+	slots[key] = value
+	return value
+}
+
+// AddAddressToAccessList 将地址加入 EIP-2929 热访问集合
+func (mdb *MemoryStateDB) AddAddressToAccessList(addr string) {
+	if _, ok := mdb.accessListAddresses[addr]; ok {
+		return
+	}
+	if mdb.accessListAddresses == nil {
+		mdb.accessListAddresses = make(map[string]struct{})
+	}
+	mdb.accessListAddresses[addr] = struct{}{}
+	mdb.addChange(accessListAddAccountChange{baseChange: baseChange{}, account: addr})
+}
+
+// AddressInAccessList 判断地址是否已在 EIP-2929 热访问集合中
+func (mdb *MemoryStateDB) AddressInAccessList(addr string) bool {
+	_, ok := mdb.accessListAddresses[addr]
+	return ok
+}
+
+// AddSlotToAccessList 将（地址，槽）加入 EIP-2929 热访问集合；地址同时视为已访问
+func (mdb *MemoryStateDB) AddSlotToAccessList(addr string, key common.Hash) {
+	addrModified := false
+	if _, ok := mdb.accessListAddresses[addr]; !ok {
+		if mdb.accessListAddresses == nil {
+			mdb.accessListAddresses = make(map[string]struct{})
+		}
+		mdb.accessListAddresses[addr] = struct{}{}
+		addrModified = true
+	}
+	slots := mdb.accessListSlots[addr]
+	if slots == nil {
+		slots = make(map[common.Hash]struct{})
+		if mdb.accessListSlots == nil {
+			mdb.accessListSlots = make(map[string]map[common.Hash]struct{})
+		}
+		mdb.accessListSlots[addr] = slots
+	}
+	_, slotPresent := slots[key]
+	if !slotPresent {
+		slots[key] = struct{}{}
+	}
+	if addrModified {
+		mdb.addChange(accessListAddAccountChange{baseChange: baseChange{}, account: addr})
+	}
+	if !slotPresent {
+		mdb.addChange(accessListAddSlotChange{baseChange: baseChange{}, account: addr, key: key})
+	}
+}
+
+// SlotInAccessList 判断（地址，槽）是否已在 EIP-2929 热访问集合中
+func (mdb *MemoryStateDB) SlotInAccessList(addr string, key common.Hash) (addressPresent bool, slotPresent bool) {
+	_, addressPresent = mdb.accessListAddresses[addr]
+	slots := mdb.accessListSlots[addr]
+	if slots != nil {
+		_, slotPresent = slots[key]
+	}
+	return addressPresent, slotPresent
 }
 
 // TransferStateData 转换合约状态数据存储

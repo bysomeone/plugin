@@ -532,6 +532,51 @@ func opMstore8(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	return nil, nil
 }
 
+// 将栈顶的零压入栈（EIP-3855 PUSH0）
+func opPush0(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
+	callContext.stack.push(new(uint256.Int))
+	return nil, nil
+}
+
+// BASEFEE 指令（EIP-3198）；chain33 没有 base fee，固定返回 0
+func opBaseFee(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
+	callContext.stack.push(new(uint256.Int))
+	return nil, nil
+}
+
+// MCOPY 内存复制（EIP-5656），栈参数顺序为 destOffset, offset, length
+func opMcopy(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
+	destOffset := callContext.stack.pop()
+	offset := callContext.stack.pop()
+	length := callContext.stack.pop()
+	if length.IsZero() {
+		return nil, nil
+	}
+	// 内置 copy 等价于 memmove，可以正确处理重叠区间；两个区间都已按 memorySize 扩展过
+	mem := callContext.memory.store
+	dest, src, size := destOffset.Uint64(), offset.Uint64(), length.Uint64()
+	copy(mem[dest:dest+size], mem[src:src+size])
+	return nil, nil
+}
+
+// 读取临时存储（EIP-1153 TLOAD）
+func opTload(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
+	loc := callContext.stack.peek()
+	hash := common.BytesToHash(loc.Bytes())
+	val := evm.StateDB.GetTransientState(callContext.contract.Address().String(), hash)
+	loc.SetBytes(val.Bytes())
+	return nil, nil
+}
+
+// 写入临时存储（EIP-1153 TSTORE）
+func opTstore(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
+	loc := callContext.stack.pop()
+	val := callContext.stack.pop()
+	evm.StateDB.SetTransientState(callContext.contract.Address().String(),
+		common.BytesToHash(loc.Bytes()), common.BytesToHash(val.Bytes()))
+	return nil, nil
+}
+
 // 加载合约状态数据
 func opSload(pc *uint64, evm *EVM, callContext *callCtx) ([]byte, error) {
 	loc := callContext.stack.peek()

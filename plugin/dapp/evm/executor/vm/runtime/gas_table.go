@@ -76,6 +76,60 @@ var (
 	gasReturnDataCopy = memoryCopierGas(2)
 )
 
+// memoryMcopy returns the memory size for MCOPY (EIP-5656). The stack order is
+// destOffset, offset, length with destOffset on top; memory must cover both the source and
+// the destination range, so it takes the larger end offset.
+func memoryMcopy(stack *Stack) (uint64, bool) {
+	length := stack.Back(2)
+	if length.IsZero() {
+		return 0, false
+	}
+	length64, overflow := length.Uint64WithOverflow()
+	if overflow {
+		return 0, true
+	}
+	destOffset, overflow := stack.Back(0).Uint64WithOverflow()
+	if overflow {
+		return 0, true
+	}
+	destEnd, overflow := math.SafeAdd(destOffset, length64)
+	if overflow {
+		return 0, true
+	}
+	offset, overflow := stack.Back(1).Uint64WithOverflow()
+	if overflow {
+		return 0, true
+	}
+	srcEnd, overflow := math.SafeAdd(offset, length64)
+	if overflow {
+		return 0, true
+	}
+	if srcEnd > destEnd {
+		return srcEnd, false
+	}
+	return destEnd, false
+}
+
+// gasMcopy charges the MCOPY memory expansion plus GasMcopyWord per copied word
+// (EIP-5656).
+func gasMcopy(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+	gas, err := memoryGasCost(mem, memorySize)
+	if err != nil {
+		return 0, err
+	}
+	words, overflow := stack.Back(2).Uint64WithOverflow()
+	if overflow {
+		return 0, ErrGasUintOverflow
+	}
+	if words, overflow = math.SafeMul(toWordSize(words), GasMcopyWord); overflow {
+		return 0, ErrGasUintOverflow
+	}
+	if gas, overflow = math.SafeAdd(gas, words); overflow {
+		return 0, ErrGasUintOverflow
+	}
+	return gas, nil
+}
+
 func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
 	var (
 		y, x    = stack.Back(1), stack.Back(0)
@@ -90,6 +144,182 @@ func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySi
 	default: // non 0 => non 0 (or 0 => 0)
 		return params.SstoreResetGas, nil
 	}
+}
+
+// gasSLoadEIP2929 charges COLD_SLOAD_COST for a slot outside the EIP-2929 access list and
+// WARM_STORAGE_READ_COST otherwise.
+func gasSLoadEIP2929(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+	slot := common.Hash(stack.peek().Bytes32())
+	addr := contract.Address().String()
+	if _, slotPresent := evm.StateDB.SlotInAccessList(addr, slot); !slotPresent {
+		evm.StateDB.AddSlotToAccessList(addr, slot)
+		return params.ColdSloadCostEIP2929, nil
+	}
+	return params.WarmStorageReadCostEIP2929, nil
+}
+
+// makeGasSStoreEIP2929 returns the net-metered (EIP-2200) SSTORE gas function with the
+// EIP-2929 cold-slot surcharge. clearingRefund is SSTORE_CLEARS_SCHEDULE: 15000 before
+// EIP-3529 and 4800 after it.
+func makeGasSStoreEIP2929(clearingRefund uint64) gasFunc {
+	return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+		// EIP-2200: fail if the remaining gas is not above the reentrancy sentry.
+		if contract.Gas <= params.SstoreSentryGasEIP2200 {
+			return 0, ErrSstoreSentry
+		}
+		var (
+			y, x    = stack.Back(1), stack.Back(0)
+			slot    = x.Bytes32()
+			addr    = contract.Address().String()
+			current = evm.StateDB.GetState(addr, slot)
+			cost    uint64
+		)
+		// Cold slot: charge COLD_SLOAD_COST once and warm the slot (which warms the address).
+		if _, slotPresent := evm.StateDB.SlotInAccessList(addr, slot); !slotPresent {
+			cost = params.ColdSloadCostEIP2929
+			evm.StateDB.AddSlotToAccessList(addr, slot)
+		}
+		value := common.Hash(y.Bytes32())
+		if current == value { // noop (1)
+			return cost + params.WarmStorageReadCostEIP2929, nil // SLOAD_GAS
+		}
+		original := evm.StateDB.GetCommittedState(addr, slot)
+		if original == current {
+			if original == (common.Hash{}) { // create slot (2.1.1)
+				return cost + params.SstoreSetGasEIP2200, nil
+			}
+			if value == (common.Hash{}) { // delete slot (2.1.2b)
+				evm.StateDB.AddRefund(clearingRefund)
+			}
+			// write existing slot (2.1.2); SSTORE_RESET_GAS = 5000 - COLD_SLOAD_COST
+			return cost + (params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929), nil
+		}
+		if original != (common.Hash{}) {
+			if current == (common.Hash{}) { // recreate slot (2.2.1.1)
+				evm.StateDB.SubRefund(clearingRefund)
+			} else if value == (common.Hash{}) { // delete slot (2.2.1.2)
+				evm.StateDB.AddRefund(clearingRefund)
+			}
+		}
+		if original == value {
+			if original == (common.Hash{}) { // reset to original inexistent slot (2.2.2.1)
+				evm.StateDB.AddRefund(params.SstoreSetGasEIP2200 - params.WarmStorageReadCostEIP2929)
+			} else { // reset to original existing slot (2.2.2.2)
+				evm.StateDB.AddRefund((params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929) - params.WarmStorageReadCostEIP2929)
+			}
+		}
+		return cost + params.WarmStorageReadCostEIP2929, nil // dirty update (2.2)
+	}
+}
+
+// gasEIP2929AccountCheck charges the cold/warm difference for an opcode whose constant cost
+// is WARM_STORAGE_READ_COST: BALANCE, EXTCODESIZE and EXTCODEHASH.
+func gasEIP2929AccountCheck(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+	addr := common.Uint256ToAddress(stack.peek()).String()
+	if !evm.StateDB.AddressInAccessList(addr) {
+		evm.StateDB.AddAddressToAccessList(addr)
+		return params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929, nil
+	}
+	return 0, nil
+}
+
+// gasExtCodeCopyEIP2929 adds the EIP-2929 cold account surcharge to EXTCODECOPY.
+func gasExtCodeCopyEIP2929(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+	gas, err := gasExtCodeCopy(evm, contract, stack, mem, memorySize)
+	if err != nil {
+		return 0, err
+	}
+	addr := common.Uint256ToAddress(stack.peek()).String()
+	if !evm.StateDB.AddressInAccessList(addr) {
+		evm.StateDB.AddAddressToAccessList(addr)
+		var overflow bool
+		if gas, overflow = math.SafeAdd(gas, params.ColdAccountAccessCostEIP2929-params.WarmStorageReadCostEIP2929); overflow {
+			return 0, ErrGasUintOverflow
+		}
+	}
+	return gas, nil
+}
+
+// makeCallVariantGasCallEIP2929 wraps a call-family gas function with EIP-2929 cold/warm
+// accounting for the target address. The constant portion is WARM_STORAGE_READ_COST, so only
+// the cold-warm difference is added here. Following go-ethereum, the difference is deducted
+// before the 63/64 calculation and added back to the returned dynamic cost.
+func makeCallVariantGasCallEIP2929(oldCalculator gasFunc) gasFunc {
+	return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+		addr := common.Uint256ToAddress(stack.Back(1)).String()
+		warmAccess := evm.StateDB.AddressInAccessList(addr)
+		coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
+		if !warmAccess {
+			evm.StateDB.AddAddressToAccessList(addr)
+			if !contract.UseGas(coldCost) {
+				return 0, ErrOutOfGas
+			}
+		}
+		gas, err := oldCalculator(evm, contract, stack, mem, memorySize)
+		if warmAccess || err != nil {
+			return gas, err
+		}
+		contract.Gas += coldCost
+		var overflow bool
+		if gas, overflow = math.SafeAdd(gas, coldCost); overflow {
+			return 0, ErrGasUintOverflow
+		}
+		return gas, nil
+	}
+}
+
+var (
+	gasSStoreEIP3529       = makeGasSStoreEIP2929(params.SstoreClearsScheduleRefundEIP3529)
+	gasCallEIP2929         = makeCallVariantGasCallEIP2929(gasCall)
+	gasCallCodeEIP2929     = makeCallVariantGasCallEIP2929(gasCallCode)
+	gasDelegateCallEIP2929 = makeCallVariantGasCallEIP2929(gasDelegateCall)
+	gasStaticCallEIP2929   = makeCallVariantGasCallEIP2929(gasStaticCall)
+)
+
+// gasCreateEip3860 charges the memory expansion plus 2 gas per 32-byte word of initcode and
+// enforces the EIP-3860 initcode size limit.
+func gasCreateEip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+	gas, err := memoryGasCost(mem, memorySize)
+	if err != nil {
+		return 0, err
+	}
+	size, overflow := stack.Back(2).Uint64WithOverflow()
+	if overflow {
+		return 0, ErrGasUintOverflow
+	}
+	if size > params.MaxInitCodeSize {
+		return 0, ErrMaxInitCodeSizeExceeded
+	}
+	moreGas := params.InitCodeWordGas * ((size + 31) / 32)
+	if gas, overflow = math.SafeAdd(gas, moreGas); overflow {
+		return 0, ErrGasUintOverflow
+	}
+	return gas, nil
+}
+
+// gasCreate2Eip3860 is gasCreateEip3860 plus the CREATE2 hashing cost per word.
+func gasCreate2Eip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+	gas, err := memoryGasCost(mem, memorySize)
+	if err != nil {
+		return 0, err
+	}
+	size, overflow := stack.Back(2).Uint64WithOverflow()
+	if overflow {
+		return 0, ErrGasUintOverflow
+	}
+	if size > params.MaxInitCodeSize {
+		return 0, ErrMaxInitCodeSizeExceeded
+	}
+	moreGas := (params.InitCodeWordGas + params.Sha3WordGas) * ((size + 31) / 32)
+	if gas, overflow = math.SafeAdd(gas, moreGas); overflow {
+		return 0, ErrGasUintOverflow
+	}
+	return gas, nil
+}
+
+// gasSelfdestructEIP3529 removes the SELFDESTRUCT refund (EIP-3529).
+func gasSelfdestructEIP3529(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+	return 0, nil
 }
 
 // 0. If *gasleft* is less than or equal to 2300, fail the current call.

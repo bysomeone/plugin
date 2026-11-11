@@ -71,7 +71,7 @@ func (evm *EVMExecutor) innerExec(msg *common.Message, txHash []byte, sigType in
 	var gas uint64
 	if evm.GetAPI().GetConfig().IsDappFork(evm.GetHeight(), "evm", evmtypes.ForkIntrinsicGas) {
 		//加上固有消费的gas
-		gas, err = intrinsicGas(msg, isCreate, true)
+		gas, err = intrinsicGas(msg, isCreate, true, env.IsEVMCompat())
 		if err != nil {
 			return nil, err
 		}
@@ -149,6 +149,10 @@ func (evm *EVMExecutor) innerExec(msg *common.Message, txHash []byte, sigType in
 	//      evm
 	// 状态机中设置当前交易状态
 	evm.mStateDB.Prepare(common.BytesToHash(txHash), index)
+	if env.IsEVMCompat() {
+		// EIP-2929: warm tx sender, tx target, coinbase and precompiles.
+		env.PrepareAccessList(msg.From(), contractAddr)
+	}
 
 	// 账户黑名单：合约调用/创建时拦截发送方与目标合约地址命中名单的情况。
 	// 两个维度均已由 chain33 的 from / ContractAddr 检查覆盖，此处为纵深防御。
@@ -200,6 +204,13 @@ func (evm *EVMExecutor) innerExec(msg *common.Message, txHash []byte, sigType in
 		return receipt, rerr
 	}
 
+	// EIP-3529: apply the refund counter at the top level, capped at gasUsed/5. Before the
+	// fork refunds are ignored entirely (the legacy behaviour).
+	if env.IsEVMCompat() {
+		usedGas = applyEIP3529Refund(usedGas, evm.mStateDB.GetRefund())
+		log.Info(logMsg, "usedGasAfterRefund", usedGas)
+	}
+
 	// 计算消耗了多少费用（实际消耗的费用）
 	usedFee, overflow := common.SafeMul(usedGas, uint64(msg.GasPrice()))
 	// 费用消耗溢出，执行失败
@@ -249,13 +260,25 @@ func (evm *EVMExecutor) innerExec(msg *common.Message, txHash []byte, sigType in
 	return receipt, nil
 }
 
+// applyEIP3529Refund subtracts min(refund, usedGas/5) from the used gas (EIP-3529).
+func applyEIP3529Refund(usedGas, refund uint64) uint64 {
+	if cap := usedGas / params.RefundQuotientEIP3529; refund > cap {
+		refund = cap
+	}
+	return usedGas - refund
+}
+
 // intrinsicGas 计算固定gas消费
-func intrinsicGas(msg *common.Message, isContractCreation bool, isEIP2028 bool) (uint64, error) {
+func intrinsicGas(msg *common.Message, isContractCreation bool, isEIP2028 bool, isEVMCompat bool) (uint64, error) {
 	var data []byte
 	if isContractCreation {
 		data = msg.Data()
 	} else {
 		data = msg.Para()
+	}
+	// EIP-3860: creation transactions reject initcode above MaxInitCodeSize.
+	if isContractCreation && isEVMCompat && len(data) > params.MaxInitCodeSize {
+		return 0, runtime.ErrMaxInitCodeSizeExceeded
 	}
 	// Set the starting gas for the raw transaction
 	var gas uint64
@@ -288,6 +311,10 @@ func intrinsicGas(msg *common.Message, isContractCreation bool, isEIP2028 bool) 
 			return 0, model.ErrGasUintOverflow
 		}
 		gas += z * params.TxDataZeroGas
+	}
+	// EIP-3860: 2 gas per 32-byte word of initcode.
+	if isContractCreation && isEVMCompat {
+		gas += params.InitCodeWordGas * ((uint64(len(data)) + 31) / 32)
 	}
 
 	return gas, nil

@@ -47,6 +47,18 @@ const (
 	SstoreResetGasEIP2200             uint64 = 5000  // Once per SSTORE operation from clean non-zero to something else
 	SstoreClearsScheduleRefundEIP2200 uint64 = 15000 // Once per SSTORE operation for clearing an originally existing storage slot
 
+	// EIP-2929 cold/warm access costs.
+	ColdAccountAccessCostEIP2929 uint64 = 2600 // COLD_ACCOUNT_ACCESS_COST
+	ColdSloadCostEIP2929         uint64 = 2100 // COLD_SLOAD_COST
+	WarmStorageReadCostEIP2929   uint64 = 100  // WARM_STORAGE_READ_COST
+
+	// EIP-3529: SSTORE_CLEARS_SCHEDULE = SSTORE_RESET_GAS + ACCESS_LIST_STORAGE_KEY_COST,
+	// where SSTORE_RESET_GAS under EIP-2929 is 5000 - COLD_SLOAD_COST.
+	SstoreClearsScheduleRefundEIP3529 uint64 = 4800
+
+	// EIP-3860 initcode metering.
+	InitCodeWordGas uint64 = 2 // Once per word of initcode on CREATE/CREATE2 and creation txs.
+
 	JumpdestGas   uint64 = 1     // Once per JUMPDEST operation.
 	EpochDuration uint64 = 30000 // Duration between proof-of-work epochs.
 
@@ -99,6 +111,11 @@ const (
 	CreateBySelfdestructGas uint64 = 25000
 
 	MaxCodeSize = 24576 // Maximum bytecode to permit for a contract
+	// MaxInitCodeSize is the maximum initcode length for a creation transaction and for
+	// CREATE/CREATE2 (EIP-3860).
+	MaxInitCodeSize = 2 * MaxCodeSize
+	// RefundQuotientEIP3529 caps refunds at gasUsed/5 (EIP-3529).
+	RefundQuotientEIP3529 uint64 = 5
 
 	// Precompiled contract gas prices
 
