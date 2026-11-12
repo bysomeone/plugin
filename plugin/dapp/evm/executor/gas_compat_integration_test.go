@@ -208,6 +208,29 @@ func TestEVMCompatGasSelfdestruct(t *testing.T) {
 		"the cold-warm difference is 2600")
 }
 
+func TestEVMCompatGasSelfdestructBeneficiaryCreation(t *testing.T) {
+	const fundedBalance = 1000
+
+	used := func(funded bool) uint64 {
+		cfg := newCompatGasTestConfig(t, true)
+		exec := newTestExecutor(t, cfg, 0)
+		beneficiary := vcomm.BytesToAddress([]byte{0x99})
+		contractAddr := deployCode(t, cfg, exec, selfdestructCode(beneficiary))
+		if funded {
+			fundAddr(t, exec, contractAddr, fundedBalance)
+		}
+		receipt, err := exec.Exec(makeCallTx(cfg, roleLegitUser, contractAddr, nil, 0), 0)
+		require.NoError(t, err)
+		require.Equal(t, int32(ctypes.ExecOk), receipt.GetTy())
+		return receiptUsedGas(t, receipt)
+	}
+
+	// 21000 tx + 3 PUSH20 + 5000 SELFDESTRUCT base + 2600 cold, empty beneficiary.
+	require.Equal(t, uint64(28603), used(false))
+	// The funded contract pays an empty beneficiary, so the payout creates it: +25000.
+	require.Equal(t, uint64(53603), used(true))
+}
+
 func TestEVMCompatEIP3860CreationTransaction(t *testing.T) {
 	// Over-limit initcode: rejected only with the fork on.
 	tooLarge := make([]byte, params.MaxInitCodeSize+1)

@@ -78,6 +78,9 @@ const (
 	// Contracts created before the fork have no nonce record (treated as 0), so their first
 	// post-fork internal CREATE does not match Ethereum exactly; contracts created after the
 	// fork match exactly.
+	// The SELFDESTRUCT 25000 empty-beneficiary surcharge can be charged for an EOA beneficiary
+	// that Ethereum considers non-empty, because account emptiness here does not include an
+	// EOA's Ethereum transaction nonce.
 	// Enable it at the same height as ForkEVMTransferRevert: without it every value transfer
 	// executed inside a reverted frame, not only the value attached to a failed CREATE, stays
 	// in the account cache and can be spent later in the same transaction.

@@ -321,17 +321,18 @@ func gasCreate2Eip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, 
 // the EIP-3529 refund. The 5000 base cost is the operation's constant gas.
 //
 // The beneficiary is charged COLD_ACCOUNT_ACCESS_COST when it is cold; the warm case adds
-// nothing (the warm cost is already part of the 5000 base). If the beneficiary is EIP-161
-// empty and the self-destructing account carries a non-zero balance, CREATE_BY_SELFDESTRUCT
-// (25000) is charged because the payout creates the beneficiary account.
+// nothing (the warm cost is already part of the 5000 base). If the beneficiary is empty and
+// the self-destructing account carries a non-zero balance, CREATE_BY_SELFDESTRUCT (25000) is
+// charged.
 //
-// chain33's StateDB.Exist only reports an account with code or (under ForkEVMCompat) a
-// non-zero nonce; a balance-only account does not exist there, so Exist is not EIP-161
-// emptiness. Empty() checks code, nonce and balance, the same inputs geth's Empty uses, and
-// it is the condition under which the payout from opSuicide creates a new coins account.
-// chain33 has no storage root, so storage does not affect emptiness (EIP-161 ignores it too).
-// The balance tested is the executing account's (contract.Address()), the same account whose
-// balance opSuicide reads before paying it out.
+// Emptiness is EIP-161 as Empty() evaluates it here: code, nonce and coin balance, with no
+// storage root (EIP-161 ignores storage too). The nonce is the contract account's stored
+// nonce; an EOA's Ethereum transaction nonce lives in LocalDB and is not part of the check.
+// A beneficiary that has sent Ethereum transactions before but holds no coin balance is
+// therefore charged the 25000, where Ethereum charges nothing. A blacklisted beneficiary is
+// refused the payout while this surcharge is still charged. The balance tested is the
+// executing account's (contract.Address()), the same account whose balance opSuicide reads
+// before paying it out.
 func gasSelfdestructEIP3529(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
 	var (
 		gas         uint64

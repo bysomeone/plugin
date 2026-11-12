@@ -358,6 +358,22 @@ func TestEVMCompatSelfdestructGas(t *testing.T) {
 	require.Equal(t, params.ColdAccountAccessCostEIP2929, gas)
 }
 
+// With the fork off the legacy table still records the 24000 SELFDESTRUCT refund. Refunds are
+// not applied to the used gas before ForkEVMCompat, so assert the refund counter directly.
+func TestEVMCompatSelfdestructLegacyRefund(t *testing.T) {
+	env := newCompatGasEnv(t, false)
+	contractAddr := addr(0x46)
+	env.deploy(contractAddr, addr(0x01), []byte{0x00})
+	stack := newGasStack(0x47)
+	defer returnStack(stack)
+
+	gas, err := gasSelfdestruct(env.evm, newGasContract(contractAddr, 100_000), stack, NewMemory(), 0)
+	require.NoError(t, err)
+	require.Zero(t, gas, "the legacy SELFDESTRUCT dynamic part is only the refund")
+	require.Equal(t, uint64(24000), env.mdb.GetRefund(),
+		"fork off records the refund even though it never reaches the used gas")
+}
+
 func TestEVMCompatSelfdestructInstructionSet(t *testing.T) {
 	on := newCompatGasEnv(t, true)
 	selfdestruct := on.evm.Interpreter.cfg.JumpTable[SELFDESTRUCT]
