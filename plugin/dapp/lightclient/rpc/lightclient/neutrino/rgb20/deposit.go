@@ -172,13 +172,25 @@ func (a *Adapter) pollTransfers() {
 }
 
 func (a *Adapter) pollTransfersOnce() {
-	if a.sidecar.Load() == nil {
-		log.Error("pollTransfersOnce", "err", "sidecar not connected")
-		return
+	sc := a.sidecar.Load()
+	if sc == nil {
+		if err := a.Connect(a.ctx); err != nil {
+			if a.allowLog("pollTransfersOnce:connect", 30*time.Second) {
+				log.Warn("pollTransfersOnce sidecar not connected, reconnect retry later", "err", err)
+			}
+			return
+		}
+		sc = a.sidecar.Load()
+		if sc == nil {
+			return
+		}
+		log.Info("pollTransfersOnce rgb20 sidecar reconnected")
 	}
-	rsp, err := a.sidecar.Load().ListTransfers(a.ctx, &pb.ListTransfersRequest{StatusFilter: "settled"})
+	rsp, err := sc.ListTransfers(a.ctx, &pb.ListTransfersRequest{StatusFilter: "settled"})
 	if err != nil {
-		log.Error("pollTransfersOnce ListTransfers", "err", err)
+		if a.allowLog("pollTransfersOnce:list", 30*time.Second) {
+			log.Warn("pollTransfersOnce ListTransfers failed, retry later", "err", err)
+		}
 		return
 	}
 	log.Info("pollTransfersOnce", "settledTransfers", len(rsp.Transfers))
@@ -187,7 +199,9 @@ func (a *Adapter) pollTransfersOnce() {
 			// 深度门控 / 签名产物缺失这两类是"已知状态"，submitDeposit 内部已按 txid 限流记过一次，
 			// 调用方不再每 30s 刷一条 ERROR。
 			if isDepositRetryNote(err) {
-				log.Debug("pollTransfersOnce deposit retry deferred", "receiveId", t.ReceiveId, "err", err)
+				if a.allowLog("pollTransfersOnce:retry:"+t.ReceiveId+":"+depositRetryNoteCategory(err), 60*time.Second) {
+					log.Debug("pollTransfersOnce deposit retry deferred", "receiveId", t.ReceiveId, "err", err)
+				}
 				continue
 			}
 			log.Error("pollTransfersOnce onSettledTransfer", "receiveId", t.ReceiveId, "err", err)
@@ -289,7 +303,8 @@ func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 		return errDepositsDisabled
 	}
 	if len(rec.Consignment) == 0 {
-		return fmt.Errorf("consignment not provided for receive %s", rec.ReceiveID)
+		return fmt.Errorf("%w: consignment not provided for receive %s",
+			errDepositConsignmentPending, rec.ReceiveID)
 	}
 	if a.bridge == nil {
 		return fmt.Errorf("chain33 bridge not set")
@@ -326,12 +341,25 @@ func (a *Adapter) submitDeposit(rec *ReceiveRecord) error {
 		return a.submitSignedDeposit(rec, art)
 	}
 
-	// 2) 构造 SPV 证明（深度门控要知道付款交易高度 H）。
+	// 2) Local depth gate before the expensive proof build when the bridge can provide a cheap
+	// height lookup: a deposit awaiting depth must not rebuild the SPV proof every poll.
+	if heightLookup, ok := a.bridge.(interface {
+		BtcDepositTxHeight(txid string) (uint64, error)
+	}); ok {
+		height, err := heightLookup.BtcDepositTxHeight(rec.Txid)
+		if err != nil {
+			return fmt.Errorf("%w: lookup deposit btc height: %w", errDepositGateUnavailable, err)
+		}
+		if err := a.checkSubmitDepth(height); err != nil {
+			return err
+		}
+	}
+	// 3) 构造 SPV 证明（深度门控要知道付款交易高度 H）。
 	proof, err := a.bridge.BuildSpvProof(rec.Txid)
 	if err != nil {
 		return fmt.Errorf("build spv proof: %w", err)
 	}
-	// 3) 本地深度门控（签名前的这一次）：链上可见深度不够就等，不签名、不提交。
+	// 4) 本地深度门控（签名前的这一次）：链上可见深度不够就等，不签名、不提交。
 	// 提交前 submitSignedDeposit 还会再核对一次（最贴近动作的那次），这里拦的是"白跑一轮 CGGMP 签名"。
 	if err := a.checkSubmitDepth(proof.BlockHeight); err != nil {
 		return err
@@ -542,8 +570,8 @@ func (a *Adapter) submitSignedDeposit(rec *ReceiveRecord, art *SignedDepositArti
 				"receiveId", rec.ReceiveID, "txid", rec.Txid, "err", err)
 			return a.markDepositMinted(rec)
 		}
-		// Waiting for fork activation is not a rejection: do not advance rejection counters.
-		if errors.Is(err, rtypes.ErrWaitingForMainChainForkActivation) {
+		// Waiting for fork activation / guardian membership is not a rejection.
+		if errors.Is(err, rtypes.ErrWaitingForMainChainForkActivation) || isGuardianMembershipWaitMessage(err) {
 			return fmt.Errorf("submit deposit: %w", err)
 		}
 		// Audit note: the chain refused this mint. The event id is keyed by receive id, so a
@@ -594,6 +622,25 @@ func (a *Adapter) markDepositMinted(rec *ReceiveRecord) error {
 // errDepositDepthPending 提交前的本地深度门控未过（不是故障，等链上深度长够）。
 var errDepositDepthPending = errors.New("deposit awaiting on-chain btc confirmations")
 
+// errDepositConsignmentPending is the normal race where the sidecar settled a transfer before
+// the consignment transport delivered it to the bridge; it is a wait, not a failure.
+var errDepositConsignmentPending = errors.New("deposit awaiting consignment delivery")
+
+// errSidecarSyncPending means the sidecar's BTC indexer has not yet synced to the required BTC
+// height. This is a waiting state (the next sidecar poll will catch up), not a permanent error.
+var errSidecarSyncPending = errors.New("waiting for sidecar btc sync")
+
+// IsWaitingForSidecarSync reports whether err is the sidecar-sync waiting state. Errors returned
+// by the sidecar/TSS notification path can lose their typed identity across the wire, so the
+// stable message is matched as a fallback.
+func IsWaitingForSidecarSync(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errSidecarSyncPending) ||
+		strings.Contains(err.Error(), "sidecar synced height too low")
+}
+
 // errDepositGateUnavailable 门控算不出来（取不到 best / 读不到链上 N）——fail-closed，同样不提交。
 var errDepositGateUnavailable = errors.New("deposit depth gate unavailable")
 
@@ -603,9 +650,59 @@ var errDepositsDisabled = errors.New("deposits disabled by the local safety conf
 // isDepositRetryNote 判断错误是不是"已知的等待状态"（submitDeposit 已自行限流记录，调用方别再刷屏）。
 func isDepositRetryNote(err error) bool {
 	return errors.Is(err, errDepositDepthPending) ||
+		errors.Is(err, errDepositConsignmentPending) ||
+		IsWaitingForSidecarSync(err) ||
 		errors.Is(err, errDepositGateUnavailable) ||
 		errors.Is(err, errDepositsDisabled) ||
-		errors.Is(err, rtypes.ErrWaitingForMainChainForkActivation)
+		errors.Is(err, rtypes.ErrWaitingForMainChainForkActivation) ||
+		isGuardianMembershipWaitMessage(err)
+}
+
+// depositRetryNoteCategory returns a bounded log-rate-limit category for a retry-note error.
+func depositRetryNoteCategory(err error) string {
+	switch {
+	case errors.Is(err, errDepositGateUnavailable):
+		return "gate-unavailable"
+	case errors.Is(err, errDepositDepthPending):
+		return "depth-pending"
+	case errors.Is(err, errDepositConsignmentPending):
+		return "consignment-pending"
+	case IsWaitingForSidecarSync(err):
+		return "sidecar-sync"
+	case errors.Is(err, errDepositsDisabled):
+		return "deposits-disabled"
+	case errors.Is(err, rtypes.ErrWaitingForMainChainForkActivation):
+		return "fork-wait"
+	case isGuardianMembershipWaitMessage(err):
+		return "guardian-wait"
+	default:
+		return "other"
+	}
+}
+
+// isGuardianMembershipWaitMessage mirrors the neutrino guardian-wait sentinel without importing
+// the parent package (the executor errors arrive here as text after crossing the chain boundary).
+func isGuardianMembershipWaitMessage(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"ErrGetGuardianNodeAddress",
+		"ErrInvalidGuardianCommitter",
+		"ErrGuardianNodeGroupUnavailable",
+		"ErrIllegalCommitAddress",
+		"invalid guardian committer",
+		"get guardian node address error",
+		"guardian node group not found",
+		"guardian node group is empty",
+		"waiting for guardian node group membership",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- 充值合约身份（#58）：settled/validated 的 asset_id 必须等于配置里该 symbol 声明的合约 ---
@@ -684,6 +781,12 @@ func requiredSubmitHeight(proofHeight, headerConfs, minConfs uint64) (uint64, bo
 		return 0, false
 	}
 	return proofHeight + extra - 1, true
+}
+
+// RequiredSubmitHeight exposes requiredSubmitHeight for callers outside this package
+// (the native BTC deposit path in neutrino/bitcoin.go uses the same depth threshold).
+func RequiredSubmitHeight(proofHeight, headerConfs, minConfs uint64) (uint64, bool) {
+	return requiredSubmitHeight(proofHeight, headerConfs, minConfs)
 }
 
 // checkSubmitDepth 本地深度门控（提交前）：链上可见深度还不够时返回 errDepositDepthPending，
@@ -917,7 +1020,8 @@ func (a *Adapter) ValidateDepositConsignment(payload *DepositSignPayload) error 
 	}
 	// 同步高度门槛（HR-3）：侧车索引器高度必须覆盖付款交易所在高度
 	if v.SyncedHeight < payload.BtcBlockHeight {
-		return fmt.Errorf("sidecar synced height too low: %d < %d", v.SyncedHeight, payload.BtcBlockHeight)
+		return fmt.Errorf("%w: sidecar synced height too low: %d < %d",
+			errSidecarSyncPending, v.SyncedHeight, payload.BtcBlockHeight)
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/33cn/chain33/types"
@@ -56,6 +57,9 @@ var (
 	// bumpWithdrawFeeCursorBucket 保存请求扫描游标（height:index），重启后从断点继续。
 	bumpWithdrawFeeCursorBucket = []byte("rgbx-bump-withdraw-fee-cursor")
 	bumpWithdrawFeeCursorKey    = []byte("cursor")
+	// bumpWithdrawFeeRetryBucket 持久化处理失败的加价请求（key = request txHash）。
+	// 游标在扫描后前进；若重试队列只存在内存里，进程重启后会永久丢掉这条请求。
+	bumpWithdrawFeeRetryBucket = []byte("rgbx-bump-withdraw-fee-retry")
 )
 
 // bumpWithdrawFeeProcessor 按高度区间拉取链上加价请求并逐条处理。
@@ -63,6 +67,9 @@ var (
 type bumpWithdrawFeeProcessor struct {
 	query  func(startHeight, startIndex, endHeight int64) (*rtypes.BumpWithdrawFeeList, error)
 	handle func(item *rtypes.BumpWithdrawFeeItem) error
+	// persistRetry/clearRetry optionally persist the retry queue across restarts.
+	persistRetry func(item *rtypes.BumpWithdrawFeeItem) error
+	clearRetry   func(item *rtypes.BumpWithdrawFeeItem) error
 
 	nextHeight int64
 	nextIndex  int64
@@ -77,8 +84,20 @@ type bumpWithdrawFeeRetry struct {
 
 // enqueueRetry 登记/更新一条处理失败的请求（按请求 txHash 去重）。
 func (p *bumpWithdrawFeeProcessor) enqueueRetry(item *rtypes.BumpWithdrawFeeItem, now time.Time) {
+	p.enqueueRetryPersist(item, now, true)
+}
+
+// enqueueRestored adds a retry loaded from durable storage without immediately re-persisting it.
+func (p *bumpWithdrawFeeProcessor) enqueueRestored(item *rtypes.BumpWithdrawFeeItem, now time.Time) {
+	p.enqueueRetryPersist(item, now, false)
+}
+
+func (p *bumpWithdrawFeeProcessor) enqueueRetryPersist(item *rtypes.BumpWithdrawFeeItem, now time.Time, persist bool) {
 	if item == nil {
 		return
+	}
+	if persist {
+		p.persistRetryItem(item)
 	}
 	key := string(item.GetTxHash())
 	for _, retry := range p.retrying {
@@ -95,12 +114,33 @@ func (p *bumpWithdrawFeeProcessor) enqueueRetry(item *rtypes.BumpWithdrawFeeItem
 	})
 }
 
+func (p *bumpWithdrawFeeProcessor) persistRetryItem(item *rtypes.BumpWithdrawFeeItem) {
+	if p.persistRetry == nil {
+		return
+	}
+	if err := p.persistRetry(item); err != nil {
+		log.Warn("bumpWithdrawFee persist retry item failed",
+			"bumpRequestTxHash", hex.EncodeToString(item.GetTxHash()), "err", err)
+	}
+}
+
+func (p *bumpWithdrawFeeProcessor) clearRetryItem(item *rtypes.BumpWithdrawFeeItem) {
+	if p.clearRetry == nil {
+		return
+	}
+	if err := p.clearRetry(item); err != nil {
+		log.Warn("bumpWithdrawFee clear retry item failed",
+			"bumpRequestTxHash", hex.EncodeToString(item.GetTxHash()), "err", err)
+	}
+}
+
 // enqueueWaiting keeps a request that is waiting for main-chain fork activation in the retry
 // set without advancing its failure/backoff counter.
 func (p *bumpWithdrawFeeProcessor) enqueueWaiting(item *rtypes.BumpWithdrawFeeItem, now time.Time) {
 	if item == nil {
 		return
 	}
+	p.persistRetryItem(item)
 	key := string(item.GetTxHash())
 	for _, retry := range p.retrying {
 		if string(retry.item.GetTxHash()) == key {
@@ -132,10 +172,10 @@ func bumpWithdrawFeeRetryDelay(attempts int) time.Duration {
 // handleItem 处理一条请求；失败进入重试集合，不影响同批其余条目。
 func (p *bumpWithdrawFeeProcessor) handleItem(item *rtypes.BumpWithdrawFeeItem, now time.Time) {
 	if err := p.handle(item); err != nil {
-		if IsWaitingForMainChainForkActivation(err) {
-			log.Debug("bumpWithdrawFee waiting for main-chain fork activation",
+		if isWaitingForChainGate(err) {
+			log.Debug("bumpWithdrawFee waiting for main-chain fork activation or guardian membership",
 				"bumpRequestTxHash", hex.EncodeToString(item.GetTxHash()),
-				"withdrawalTxHash", hex.EncodeToString(item.GetWithdrawalTxHash()))
+				"withdrawalTxHash", hex.EncodeToString(item.GetWithdrawalTxHash()), "err", err)
 			p.enqueueWaiting(item, now)
 			return
 		}
@@ -158,9 +198,9 @@ func (p *bumpWithdrawFeeProcessor) retryPending(now time.Time) {
 			continue
 		}
 		if err := p.handle(retry.item); err != nil {
-			if IsWaitingForMainChainForkActivation(err) {
-				log.Debug("bumpWithdrawFee retry waiting for main-chain fork activation",
-					"bumpRequestTxHash", hex.EncodeToString(retry.item.GetTxHash()))
+			if isWaitingForChainGate(err) {
+				log.Debug("bumpWithdrawFee retry waiting for main-chain fork activation or guardian membership",
+					"bumpRequestTxHash", hex.EncodeToString(retry.item.GetTxHash()), "err", err)
 				retry.nextRetry = now.Add(bumpWithdrawFeePollInterval)
 				kept = append(kept, retry)
 				continue
@@ -172,6 +212,7 @@ func (p *bumpWithdrawFeeProcessor) retryPending(now time.Time) {
 			kept = append(kept, retry)
 			continue
 		}
+		p.clearRetryItem(retry.item)
 	}
 	p.retrying = kept
 }
@@ -206,6 +247,69 @@ func (p *bumpWithdrawFeeProcessor) pollOnce(endHeight int64, now time.Time) bool
 		p.nextIndex = 0
 	}
 	return true
+}
+
+// persistBumpWithdrawFeeRetry stores one failed bump request so it survives a restart.
+func (n *neutrinoClient) persistBumpWithdrawFeeRetry(item *rtypes.BumpWithdrawFeeItem) error {
+	if n.neutrinoCfg.Database == nil || item == nil || len(item.GetTxHash()) == 0 {
+		return nil
+	}
+	return walletdb.Update(n.neutrinoCfg.Database, func(tx walletdb.ReadWriteTx) error {
+		bucket, err := tx.CreateTopLevelBucket(bumpWithdrawFeeRetryBucket)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(item.GetTxHash(), types.Encode(item))
+	})
+}
+
+// clearBumpWithdrawFeeRetry removes a request from the persistent retry set after success.
+func (n *neutrinoClient) clearBumpWithdrawFeeRetry(item *rtypes.BumpWithdrawFeeItem) error {
+	if n.neutrinoCfg.Database == nil || item == nil || len(item.GetTxHash()) == 0 {
+		return nil
+	}
+	return walletdb.Update(n.neutrinoCfg.Database, func(tx walletdb.ReadWriteTx) error {
+		bucket := tx.ReadWriteBucket(bumpWithdrawFeeRetryBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.Delete(item.GetTxHash())
+	})
+}
+
+// loadBumpWithdrawFeeRetries restores persisted failed bump requests after a restart.
+func (n *neutrinoClient) loadBumpWithdrawFeeRetries() []*rtypes.BumpWithdrawFeeItem {
+	if n.neutrinoCfg.Database == nil {
+		return nil
+	}
+	var items []*rtypes.BumpWithdrawFeeItem
+	err := walletdb.View(n.neutrinoCfg.Database, func(tx walletdb.ReadTx) error {
+		bucket := tx.ReadBucket(bumpWithdrawFeeRetryBucket)
+		if bucket == nil {
+			return nil
+		}
+		return bucket.ForEach(func(k, v []byte) error {
+			if len(v) == 0 {
+				return nil
+			}
+			item := &rtypes.BumpWithdrawFeeItem{}
+			if err := types.Decode(v, item); err != nil {
+				log.Warn("loadBumpWithdrawFeeRetries decode failed, skip entry",
+					"key", hex.EncodeToString(k), "err", err)
+				return nil
+			}
+			if len(item.GetTxHash()) == 0 {
+				return nil
+			}
+			items = append(items, item)
+			return nil
+		})
+	})
+	if err != nil {
+		log.Warn("loadBumpWithdrawFeeRetries failed", "err", err)
+		return nil
+	}
+	return items
 }
 
 // loadBumpWithdrawFeeCursor 读加价请求扫描断点。缺失/损坏一律从头开始（处理是幂等的）。
@@ -375,6 +479,21 @@ type bumpWithdrawFeeHandler struct {
 }
 
 // handle 处理一条链上加价请求。返回 error 表示可重试的失败；nil 表示成功或按规则跳过。
+// isBumpPendingTerminalErr reports whether a pending lookup error means the withdrawal tx is
+// permanently absent/terminal (not a transient RPC failure), so retrying must stop.
+func isBumpPendingTerminalErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, types.ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "errnotfound") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "not exist")
+}
+
 func (h *bumpWithdrawFeeHandler) handle(item *rtypes.BumpWithdrawFeeItem) error {
 	if item == nil || len(item.GetWithdrawalTxHash()) == 0 || item.GetFeeRate() <= 0 {
 		return fmt.Errorf("invalid bump withdraw fee request")
@@ -382,10 +501,17 @@ func (h *bumpWithdrawFeeHandler) handle(item *rtypes.BumpWithdrawFeeItem) error 
 	burnTxHash := item.GetWithdrawalTxHash()
 	pending, err := h.deps.getPending(burnTxHash)
 	if err != nil {
+		if isBumpPendingTerminalErr(err) {
+			log.Debug("bumpWithdrawFee skip missing/terminal withdraw",
+				"withdrawalTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			return nil
+		}
 		return err
 	}
 	if pending == nil {
-		return fmt.Errorf("pending withdraw %s not found", hex.EncodeToString(burnTxHash))
+		log.Debug("bumpWithdrawFee skip missing/terminal withdraw (nil pending)",
+			"withdrawalTxHash", hex.EncodeToString(burnTxHash))
+		return nil
 	}
 	if pending.GetConfirmed() {
 		log.Debug("bumpWithdrawFee skip confirmed withdraw", "withdrawalTxHash", hex.EncodeToString(burnTxHash))
@@ -512,11 +638,17 @@ func (n *neutrinoClient) bumpWithdrawFeeWorker() {
 		return
 	}
 	p := &bumpWithdrawFeeProcessor{
-		query:  n.listBumpWithdrawFeeRequestsBounded,
-		handle: n.newBumpWithdrawFeeHandler().handle,
+		query:        n.listBumpWithdrawFeeRequestsBounded,
+		handle:       n.newBumpWithdrawFeeHandler().handle,
+		persistRetry: n.persistBumpWithdrawFeeRetry,
+		clearRetry:   n.clearBumpWithdrawFeeRetry,
 	}
 	p.nextHeight, p.nextIndex = n.loadBumpWithdrawFeeCursor()
-	log.Info("bumpWithdrawFeeWorker start", "startHeight", p.nextHeight, "startIndex", p.nextIndex)
+	for _, item := range n.loadBumpWithdrawFeeRetries() {
+		p.enqueueRestored(item, time.Now())
+	}
+	log.Info("bumpWithdrawFeeWorker start", "startHeight", p.nextHeight, "startIndex", p.nextIndex,
+		"pendingRetries", len(p.retrying))
 
 	delay := bumpWithdrawFeePollInterval
 	timer := time.NewTimer(delay)

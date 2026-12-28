@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"time"
+
+	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
 )
 
 // 侧车 B1 修复后，BuildWithdrawal 会按未签名 BTC txid 占住输入 RGB seal
@@ -55,15 +57,19 @@ func (n *neutrinoClient) reconcileWithdrawBuild(burnTxHash []byte) {
 	}
 	terminal, err := n.getWithdrawFinalState(burnTxHash)
 	if err != nil {
-		log.Warn("reconcile rgb20 withdraw build: read final state failed, retry later",
-			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		if n.allowLog("release:final-state:"+hex.EncodeToString(burnTxHash), 30*time.Second) {
+			log.Warn("reconcile rgb20 withdraw build: read final state failed, retry later",
+				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		}
 		return
 	}
 	switch terminal {
 	case withdrawFinalReleased:
 		if err := n.releaseRgb20WithdrawBuild(burnTxHash); err != nil {
-			log.Error("reconcile rgb20 withdraw build: release sidecar seal failed, retry later",
-				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			if n.allowLog("release:sidecar:"+hex.EncodeToString(burnTxHash), 30*time.Second) {
+				log.Error("reconcile rgb20 withdraw build: release sidecar seal failed, retry later",
+					"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			}
 			return
 		}
 		log.Info("reconcile rgb20 withdraw build: released sidecar seal reservation",
@@ -72,8 +78,10 @@ func (n *neutrinoClient) reconcileWithdrawBuild(burnTxHash []byte) {
 		// Settled payment keeps the sidecar replay archive intact (never Abandon). Drop only
 		// the local unsigned-build record so this burn is not re-queried every cycle.
 		if err := n.rgb20.ClearWithdrawPsbt(burnTxHash); err != nil {
-			log.Warn("reconcile rgb20 withdraw build: clear build record for settled withdraw failed",
-				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			if n.allowLog("release:clear-psbt:"+hex.EncodeToString(burnTxHash), 30*time.Second) {
+				log.Warn("reconcile rgb20 withdraw build: clear build record for settled withdraw failed",
+					"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			}
 		}
 	}
 }
@@ -94,6 +102,13 @@ func (n *neutrinoClient) releaseWorker() {
 		case <-n.ctx.Done():
 			return
 		case <-ticker.C:
+			if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+				if n.allowLog("releaseWorker:fork-wait", 30*time.Second) {
+					log.Debug("releaseWorker waiting for main-chain rgbx executor fork activation",
+						"err", err)
+				}
+				continue
+			}
 			n.reconcileWithdrawBuildsOnce()
 		}
 	}

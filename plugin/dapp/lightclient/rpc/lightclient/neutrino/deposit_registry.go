@@ -2,6 +2,7 @@ package neutrino
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -68,6 +69,9 @@ type depositRegistryProcessor struct {
 	nextIndex  int64
 	// retrying 导入失败的登记，按发现顺序重试（数量小，线性去重即可）。
 	retrying []depositRegistration
+	// logs rate-limits repeated retry/query warnings so a permanent failure does not ALERT
+	// on every 10s poll.
+	logs waitLogLimiter
 }
 
 // depositRegistrationKey 重试持久化的键：覆盖 userID / generation / pkScript / rgbPkScript。
@@ -196,9 +200,12 @@ func (p *depositRegistryProcessor) retryPending() {
 	kept := p.retrying[:0]
 	for _, reg := range p.retrying {
 		if err := p.ensure(reg); err != nil {
-			log.Error("ALERT deposit registry retry still failing: deposits to this user's BTC address "+
-				"stay invisible to the bridge", "userID", reg.userID,
-				"generation", reg.generation, "pkScript", hex.EncodeToString(reg.pkScript), "err", err)
+			if p.logs.allow(fmt.Sprintf("retry:%s:%d:%s", reg.userID, reg.generation, hex.EncodeToString(reg.pkScript)),
+				10*time.Minute) {
+				log.Error("ALERT deposit registry retry still failing: deposits to this user's BTC address "+
+					"stay invisible to the bridge", "userID", reg.userID,
+					"generation", reg.generation, "pkScript", hex.EncodeToString(reg.pkScript), "err", err)
+			}
 			kept = append(kept, reg)
 			continue
 		}
@@ -224,8 +231,10 @@ func (p *depositRegistryProcessor) pollOnce(endHeight int64) {
 		}
 		list, err := p.query(p.nextHeight, p.nextIndex, windowEnd)
 		if err != nil {
-			log.Warn("depositRegistry list registrations failed, retry next round",
-				"startHeight", p.nextHeight, "startIndex", p.nextIndex, "endHeight", windowEnd, "err", err)
+			if p.logs.allow("query-failed", 30*time.Second) {
+				log.Warn("depositRegistry list registrations failed, retry next round",
+					"startHeight", p.nextHeight, "startIndex", p.nextIndex, "endHeight", windowEnd, "err", err)
+			}
 			return
 		}
 		items := list.GetItems()
@@ -355,7 +364,13 @@ func (n *neutrinoClient) listDepositRegistrations(startHeight, startIndex, endHe
 		EndHeight:   endHeight,
 		Count:       depositRegistryQueryCount,
 	}
-	reply, err := n.mainChainGrpc.QueryChain(n.ctx, &types.ChainExecutor{
+	parent := n.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, mainChainQueryTimeout)
+	defer cancel()
+	reply, err := n.mainChainGrpc.QueryChain(ctx, &types.ChainExecutor{
 		Driver:   rtypes.RgbxX,
 		FuncName: "ListDepositRegistrations",
 		Param:    types.Encode(req),
@@ -408,6 +423,13 @@ func (n *neutrinoClient) depositRegistryWorker() {
 		case <-n.ctx.Done():
 			return
 		case <-ticker.C:
+			if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+				if n.allowLog("depositRegistryWorker:fork-wait", 30*time.Second) {
+					log.Debug("depositRegistryWorker waiting for main-chain rgbx executor fork activation",
+						"err", err)
+				}
+				continue
+			}
 			// 先重试旧的失败项：本轮新失败的条目留到下个周期，避免同一轮重复报错。
 			p.retryPending()
 			endHeight := n.getMainChainHeight()

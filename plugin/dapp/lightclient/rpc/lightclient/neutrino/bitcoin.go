@@ -158,6 +158,12 @@ func (n *neutrinoClient) submitBtcHeadersOnce(r *btcHeaderReconciler, st *btcHea
 	if err := n.requireMainChainForkActiveForExec(ltypes.LightclientX); err != nil {
 		return
 	}
+	if err := n.requireGuardianMembershipReady(); err != nil {
+		if st.report.allow("guardian-wait") {
+			log.Debug("submitBtcHeadersOnce waiting for guardian node group membership, retry later", "err", err)
+		}
+		return
+	}
 
 	plan, err := r.plan(localTip)
 	if err != nil {
@@ -264,12 +270,7 @@ func (n *neutrinoClient) depositWatcher() {
 			retryList = retryList[:0]
 			for _, pendingTx := range temp {
 				if err := n.commitDepositTx(pendingTx); err != nil {
-					if IsWaitingForMainChainForkActivation(err) {
-						log.Debug("depositWatcher waiting for main-chain fork activation, retry later",
-							"txHash", pendingTx.txHash.String())
-					} else {
-						log.Error("depositWatcher commitDepositTx retry", "txHash", pendingTx.txHash.String(), "err", err)
-					}
+					n.logDepositWatcherCommitError("depositWatcher commitDepositTx retry", pendingTx, err)
 					retryList = append(retryList, pendingTx)
 				}
 			}
@@ -287,15 +288,38 @@ func (n *neutrinoClient) depositWatcher() {
 			}
 
 			if err := n.commitDepositTx(pendingTx); err != nil {
-				if IsWaitingForMainChainForkActivation(err) {
-					log.Debug("depositWatcher waiting for main-chain fork activation, retry later",
-						"txHash", pendingTx.txHash.String())
-				} else {
-					log.Error("depositWatcher commitDepositTx", "txHash", pendingTx.txHash.String(), "err", err)
-				}
+				n.logDepositWatcherCommitError("depositWatcher commitDepositTx", pendingTx, err)
 				retryList = append(retryList, pendingTx)
 			}
 		}
+	}
+}
+
+// logDepositWatcherCommitError logs a retryable deposit commit error: waiting states (fork
+// activation / confirmation depth) are Debug-only so long waits do not spam ERROR; genuine
+// transient failures keep the original ERROR log.
+func (n *neutrinoClient) logDepositWatcherCommitError(event string, pendingTx *btcPendingTx, err error) {
+	switch {
+	case IsWaitingForMainChainForkActivation(err):
+		log.Debug(event+" waiting for main-chain fork activation, retry later",
+			"txHash", pendingTx.txHash.String())
+	case IsWaitingForBtcDepositDepth(err):
+		if IsBtcDepthGateUnavailable(err) {
+			if n.allowLog("deposit-watcher:depth-gate-unavailable:"+pendingTx.txHash.String(), 60*time.Second) {
+				log.Warn(event+" cannot evaluate the btc confirmation depth, withholding submission (fail-closed)",
+					"txHash", pendingTx.txHash.String(), "err", err)
+			}
+		} else {
+			log.Debug(event+" waiting for btc deposit confirmation depth, retry later",
+				"txHash", pendingTx.txHash.String(), "err", err)
+		}
+	case IsWaitingForGuardianNodeGroup(err):
+		if n.allowLog("deposit-watcher:guardian-wait:"+pendingTx.txHash.String(), 30*time.Second) {
+			log.Debug(event+" waiting for guardian node group membership, retry later",
+				"txHash", pendingTx.txHash.String(), "err", err)
+		}
+	default:
+		log.Error(event, "txHash", pendingTx.txHash.String(), "err", err)
 	}
 }
 
@@ -352,7 +376,7 @@ func classifyDepositSubmitErr(err error) depositSubmitResult {
 		return depositSubmitAccepted
 	}
 	// Waiting for fork activation must stay retryable and must never mark the deposit rejected.
-	if IsWaitingForMainChainForkActivation(err) {
+	if IsWaitingForMainChainForkActivation(err) || IsWaitingForGuardianNodeGroup(err) {
 		return depositSubmitTransient
 	}
 	msg := err.Error()
@@ -368,42 +392,58 @@ func classifyDepositSubmitErr(err error) depositSubmitResult {
 }
 
 func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
-	stateKey := depositStateKey(pendingTx.txHash, pendingTx.chain33DepositAddress, pendingTx.depositAmount)
+	if pendingTx == nil {
+		return fmt.Errorf("pending tx data missing")
+	}
+	snap := n.pendingSnapshot(pendingTx)
+	stateKey := depositStateKey(snap.txHash, snap.chain33DepositAddress, snap.depositAmount)
 	if state := n.getDepositState(stateKey); bytes.Equal(state, depositStatusProcessed) || bytes.Equal(state, depositStatusRejected) {
-		log.Debug("commitDepositTx already settled", "txHash", pendingTx.txHash.String(),
-			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount,
+		log.Debug("commitDepositTx already settled", "txHash", snap.txHash.String(),
+			"depositAddress", snap.chain33DepositAddress, "amount", snap.depositAmount,
 			"state", string(state))
-		n.bw.removePendingTx(pendingKeyOf(pendingTx))
+		n.bw.removePendingTx(snap.pendingKey())
 		return nil
 	}
 	// 分类排除防御（BL-5）：已知 RGB 交易由 RGB20 路径铸造，跳过 BTC 铸造。
-	if n.rgb20 != nil && n.rgb20.IsKnownRgbTxid(pendingTx.txHash.String()) {
-		log.Debug("commitDepositTx skip known rgb tx", "txHash", pendingTx.txHash.String())
+	if n.rgb20 != nil && n.rgb20.IsKnownRgbTxid(snap.txHash.String()) {
+		log.Debug("commitDepositTx skip known rgb tx", "txHash", snap.txHash.String())
 		return nil
 	}
 	// Wait for the main-chain rgbx executor fork before building the SPV proof or submitting.
 	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
 		return err
 	}
-	proof, err := n.bw.buildTxExistenceProofWithCoinbase(pendingTx)
+	// Wait for guardian membership before building the proof / submitting.
+	if err := n.requireGuardianMembershipReady(); err != nil {
+		return err
+	}
+	// Local pre-submit depth gate: wait until the local best height is deep enough that the
+	// relayed header chain already satisfies the main-chain executor's min confirmations.
+	if err := n.checkBtcActionDepth(snap.blockHeight, ErrWaitingForBtcDepositDepth); err != nil {
+		return err
+	}
+	proof, err := n.bw.buildTxExistenceProofFromSnapshot(snap)
 	if err != nil {
-		log.Error("commitDepositTx buildTxExistenceProof", "txHash", pendingTx.txHash.String(), "err", err)
+		log.Error("commitDepositTx buildTxExistenceProof", "txHash", snap.txHash.String(), "err", err)
 		return err
 	}
 	spv := proof.spv
-	buf := bytes.NewBuffer(make([]byte, 0, pendingTx.tx.SerializeSizeStripped()))
-	if err = pendingTx.tx.SerializeNoWitness(buf); err != nil {
-		log.Error("commitDepositTx SerializeNoWitness", "txHash", pendingTx.txHash.String(), "err", err)
+	if snap.tx == nil {
+		return fmt.Errorf("pending tx data missing")
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, snap.tx.SerializeSizeStripped()))
+	if err = snap.tx.SerializeNoWitness(buf); err != nil {
+		log.Error("commitDepositTx SerializeNoWitness", "txHash", snap.txHash.String(), "err", err)
 		return err
 	}
 	deposit := &rtypes.DepositAsset{
-		Amount:         int64(pendingTx.depositAmount),
-		DepositAddress: pendingTx.chain33DepositAddress,
+		Amount:         int64(snap.depositAmount),
+		DepositAddress: snap.chain33DepositAddress,
 		AssetSymbol:    rtypes.BTCSymbol,
 		TxProof: &rtypes.BtcTxProof{
 			TxData:              buf.Bytes(),
-			BlockHash:           pendingTx.blockHash.String(),
-			BlockHeight:         uint64(pendingTx.blockHeight),
+			BlockHash:           snap.blockHash.String(),
+			BlockHeight:         uint64(snap.blockHeight),
 			TxIndex:             spv.GetTxIndex(),
 			MerkleProof:         spv.GetBranchProof(),
 			CoinbaseTxData:      proof.coinbaseTxData,
@@ -415,15 +455,15 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 	case depositSubmitAccepted, depositSubmitDuplicateAccepted:
 		if submitErr != nil {
 			log.Info("commitDepositTx deposit already on chain, treat as accepted",
-				"btxHash", pendingTx.txHash.String(), "mainChainTxHash", mainChainTxHash,
-				"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", submitErr)
+				"btxHash", snap.txHash.String(), "mainChainTxHash", mainChainTxHash,
+				"depositAddress", snap.chain33DepositAddress, "amount", snap.depositAmount, "err", submitErr)
 		}
 		if err = n.setDepositState(stateKey, depositStatusProcessed); err != nil {
-			log.Error("commitDepositTx setDepositState processed", "txHash", pendingTx.txHash.String(),
-				"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", err)
+			log.Error("commitDepositTx setDepositState processed", "txHash", snap.txHash.String(),
+				"depositAddress", snap.chain33DepositAddress, "amount", snap.depositAmount, "err", err)
 		}
-		n.bw.removePendingTx(pendingKeyOf(pendingTx))
-		log.Debug("commitDepositTx submit deposit success", "btxHash", pendingTx.txHash.String(),
+		n.bw.removePendingTx(snap.pendingKey())
+		log.Debug("commitDepositTx submit deposit success", "btxHash", snap.txHash.String(),
 			"depositAddr", deposit.GetDepositAddress(), "amount", deposit.GetAmount(),
 			"mainChainTxHash", mainChainTxHash)
 		return nil
@@ -431,18 +471,18 @@ func (n *neutrinoClient) commitDepositTx(pendingTx *btcPendingTx) error {
 		// 确定性拒绝：不重试、不阻塞后续充值。记录终态并移除 pending，重启/重放时直接跳过。
 		log.Error("ALERT commitDepositTx deposit claim rejected by chain33, not retried; manual action required: "+
 			"verify whether this deposit needs a refund or manual recovery",
-			"btxTxHash", pendingTx.txHash.String(), "depositAddress", pendingTx.chain33DepositAddress,
-			"amount", pendingTx.depositAmount, "generation", pendingTx.depositGeneration,
+			"btxTxHash", snap.txHash.String(), "depositAddress", snap.chain33DepositAddress,
+			"amount", snap.depositAmount, "generation", snap.depositGeneration,
 			"mainChainTxHash", mainChainTxHash, "err", submitErr)
 		if stateErr := n.setDepositState(stateKey, depositStatusRejected); stateErr != nil {
-			log.Error("commitDepositTx setDepositState rejected", "txHash", pendingTx.txHash.String(),
-				"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", stateErr)
+			log.Error("commitDepositTx setDepositState rejected", "txHash", snap.txHash.String(),
+				"depositAddress", snap.chain33DepositAddress, "amount", snap.depositAmount, "err", stateErr)
 		}
-		n.bw.removePendingTx(pendingKeyOf(pendingTx))
+		n.bw.removePendingTx(snap.pendingKey())
 		return nil
 	default:
-		log.Warn("commitDepositTx transient submit failure, retry later", "btxTxHash", pendingTx.txHash.String(),
-			"depositAddress", pendingTx.chain33DepositAddress, "amount", pendingTx.depositAmount, "err", submitErr)
+		log.Warn("commitDepositTx transient submit failure, retry later", "btxTxHash", snap.txHash.String(),
+			"depositAddress", snap.chain33DepositAddress, "amount", snap.depositAmount, "err", submitErr)
 		return submitErr
 	}
 }
@@ -516,6 +556,9 @@ func (n *neutrinoClient) processWithdrawRequest(req *withdrawRequest) (err error
 	// Only build/sign/broadcast after the main-chain rgbx executor fork is active. Returns the
 	// waiting sentinel before any wallet input reservation or signing round; nothing is released.
 	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+		return err
+	}
+	if err := n.requireGuardianMembershipReady(); err != nil {
 		return err
 	}
 	// Audit: record the locked native-BTC withdrawal as soon as the request is accepted and
@@ -1058,7 +1101,14 @@ func (n *neutrinoClient) retryRgb20Withdraw(p *rtypes.PendingTx, logMsg string) 
 	if err == nil {
 		return false
 	}
-	if IsWaitingForMainChainForkActivation(err) {
+	if IsWaitingForMainChainForkActivation(err) || IsWaitingForGuardianNodeGroup(err) {
+		return true
+	}
+	if rgb20.IsWaitingForSidecarSync(err) {
+		if n.allowLog("rgb20-withdraw:sidecar-sync:"+hex.EncodeToString(p.GetTxHash()), 60*time.Second) {
+			log.Info(logMsg+" waiting for sidecar sync, retry later",
+				"txHash", hex.EncodeToString(p.GetTxHash()), "err", err)
+		}
 		return true
 	}
 	txHash := hex.EncodeToString(p.GetTxHash())
@@ -1178,6 +1228,11 @@ func (n *neutrinoClient) withdrawalProcessor() {
 					if IsWaitingForMainChainForkActivation(err) {
 						log.Debug("withdrawalProcessor waiting for main-chain fork activation before retrying unlock",
 							"txHash", hex.EncodeToString(pending.GetTxHash()))
+					} else if IsWaitingForGuardianNodeGroup(err) {
+						if n.allowLog("withdraw-unlock:guardian-wait:"+hex.EncodeToString(pending.GetTxHash()), 30*time.Second) {
+							log.Debug("withdrawalProcessor waiting for guardian node group membership before retrying unlock",
+								"txHash", hex.EncodeToString(pending.GetTxHash()), "err", err)
+						}
 					} else {
 						log.Error("withdrawalProcessor retry unlock", "txHash", hex.EncodeToString(pending.GetTxHash()), "err", err)
 					}
@@ -1234,58 +1289,93 @@ func (n *neutrinoClient) commitWithdrawConfirm(confirm *rtypes.ConfirmTx, confir
 }
 
 func (n *neutrinoClient) buildWithdrawConfirm(btcPending *btcPendingTx, pendingTxBlockIndex *rtypes.TxBlockIndex) *rtypes.ConfirmTx {
-	if pendingTxBlockIndex == nil {
+	if pendingTxBlockIndex == nil || btcPending == nil {
 		return nil
 	}
-	proof, err := n.bw.buildTxExistenceProofWithCoinbase(btcPending)
+	return n.buildWithdrawConfirmFromSnapshot(n.bw.snapshotPending(btcPending), pendingTxBlockIndex)
+}
+
+func (n *neutrinoClient) buildWithdrawConfirmFromSnapshot(snap btcPendingSnapshot, pendingTxBlockIndex *rtypes.TxBlockIndex) *rtypes.ConfirmTx {
+	if pendingTxBlockIndex == nil || snap.tx == nil {
+		return nil
+	}
+	proof, err := n.bw.buildTxExistenceProofFromSnapshot(snap)
 	if err != nil {
-		log.Error("buildWithdrawConfirmPayload buildTxExistenceProof", "btcTxHash", btcPending.txHash.String(),
-			"chain33WithdrawTxHash", hex.EncodeToString(btcPending.chain33WithdrawTxHash), "err", err)
+		log.Error("buildWithdrawConfirmPayload buildTxExistenceProof", "btcTxHash", snap.txHash.String(),
+			"chain33WithdrawTxHash", hex.EncodeToString(snap.chain33WithdrawTxHash), "err", err)
 		return nil
 	}
 	spv := proof.spv
-	buf := bytes.NewBuffer(make([]byte, 0, btcPending.tx.SerializeSizeStripped()))
-	if err = btcPending.tx.SerializeNoWitness(buf); err != nil {
-		log.Error("buildWithdrawConfirmPayload SerializeNoWitness", "btcTxHash", btcPending.txHash.String(),
-			"chain33WithdrawTxHash", hex.EncodeToString(btcPending.chain33WithdrawTxHash), "err", err)
+	buf := bytes.NewBuffer(make([]byte, 0, snap.tx.SerializeSizeStripped()))
+	if err = snap.tx.SerializeNoWitness(buf); err != nil {
+		log.Error("buildWithdrawConfirmPayload SerializeNoWitness", "btcTxHash", snap.txHash.String(),
+			"chain33WithdrawTxHash", hex.EncodeToString(snap.chain33WithdrawTxHash), "err", err)
 		return nil
 	}
-	minPendingHeight := n.rgbx.pendingCache.getMinPendingHeight()
+	confirmedBlockHeight := int64(0)
+	if n.rgbx != nil {
+		confirmedBlockHeight = n.rgbx.confirmedBlockHeightForConfirm()
+	}
 	confirm := &rtypes.ConfirmTx{
 		ActionType:           rtypes.TyWithdrawAsset,
-		ConfirmedBlockHeight: minPendingHeight - 1,
+		ConfirmedBlockHeight: confirmedBlockHeight,
 		TxBlockHeight:        pendingTxBlockIndex.GetBlockHeight(),
 		TxIndex:              pendingTxBlockIndex.GetTxIndex(),
-		TxHash:               btcPending.chain33WithdrawTxHash,
+		TxHash:               snap.chain33WithdrawTxHash,
 		BtcTxProof: &rtypes.BtcTxProof{
 			TxData:              buf.Bytes(),
-			BlockHash:           btcPending.blockHash.String(),
-			BlockHeight:         uint64(btcPending.blockHeight),
+			BlockHash:           snap.blockHash.String(),
+			BlockHeight:         uint64(snap.blockHeight),
 			TxIndex:             spv.GetTxIndex(),
 			MerkleProof:         spv.GetBranchProof(),
 			CoinbaseTxData:      proof.coinbaseTxData,
 			CoinbaseMerkleProof: proof.coinbaseMerkleProof,
 		},
 	}
-	if err := n.attachRgb20ConsignmentHash(confirm, btcPending); err != nil {
+	if err := n.attachRgb20ConsignmentHash(confirm, snap.pendingTx()); err != nil {
 		log.Error("buildWithdrawConfirm attach rgb20 consignment hash, retry later",
-			"btcTxHash", btcPending.txHash.String(),
-			"chain33WithdrawTxHash", hex.EncodeToString(btcPending.chain33WithdrawTxHash), "err", err)
+			"btcTxHash", snap.txHash.String(),
+			"chain33WithdrawTxHash", hex.EncodeToString(snap.chain33WithdrawTxHash), "err", err)
 		return nil
 	}
 	return confirm
 }
 
 func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
+	if confirm == nil || confirm.btcPending == nil {
+		if n.allowLog("withdraw-confirm:nil-pending", 30*time.Second) {
+			log.Error("processWithdrawConfirm nil pending confirm, dropping", "confirm", confirm)
+		}
+		return true
+	}
+	snap := n.bw.snapshotPending(confirm.btcPending)
 
 	// 已知 RGB20 提现交易但缺 chain33 关联（txid↔pending 映射缺失）→ 直接丢弃，
 	// 避免 getPendingTxBlockIndex("") 对空 hash 反复查询造成死循环（HR-2）。
-	if confirm.btcPending != nil && n.rgb20 != nil &&
-		n.rgb20.IsKnownRgbTxid(confirm.btcPending.txHash.String()) &&
-		len(confirm.btcPending.chain33WithdrawTxHash) == 0 {
+	if n.rgb20 != nil &&
+		n.rgb20.IsKnownRgbTxid(snap.txHash.String()) &&
+		len(snap.chain33WithdrawTxHash) == 0 {
 		log.Error("processWithdrawConfirm rgb20 withdraw missing chain33 mapping",
-			"btcTxid", confirm.btcPending.txHash.String())
-		n.bw.removePendingTx(pendingKeyOf(confirm.btcPending))
+			"btcTxid", snap.txHash.String())
+		n.bw.removePendingTx(snap.pendingKey())
+		return true
+	}
+
+	// Local confirmed-state cleanup must run before the fork/guardian/depth gates: even if
+	// the guardian group is gone or depth is not evaluable, an already-confirmed withdrawal
+	// should still clear local state and removed pending entry.
+	if len(snap.chain33WithdrawTxHash) > 0 &&
+		bytes.Equal(n.getWithdrawState(snap.chain33WithdrawTxHash), withdrawStatusConfirmed) {
+		confirmHash := hex.EncodeToString(snap.chain33WithdrawTxHash)
+		if n.rgbx != nil {
+			n.rgbx.pendingCache.removeTx(confirmHash)
+		}
+		n.bw.removePendingTx(snap.pendingKey())
+		if err := n.clearWithdrawStickyUTXO(snap.chain33WithdrawTxHash); err != nil {
+			log.Error("processWithdrawConfirm clearWithdrawFirstInput", "confirmHash", confirmHash, "err", err)
+		}
+		n.dropSignedWithdrawTx(snap.chain33WithdrawTxHash)
+		log.Debug("processWithdrawConfirm already confirmed local state", "confirmHash", confirmHash)
 		return true
 	}
 
@@ -1294,28 +1384,49 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 	if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
 		return false
 	}
+	if err := n.requireGuardianMembershipReady(); err != nil {
+		if n.allowLog("withdraw-confirm:guardian-wait:"+snap.txHash.String(), 30*time.Second) {
+			log.Debug("processWithdrawConfirm waiting for guardian node group membership, retry later",
+				"btcTxHash", snap.txHash.String(), "err", err)
+		}
+		return false
+	}
+	// Local pre-submit depth gate: do not build/submit the Confirm tx until the relayed header
+	// chain already satisfies the executor's min confirmations (H + B + N - 1).
+	if err := n.checkBtcActionDepth(snap.blockHeight, ErrWaitingForBtcConfirmDepth); err != nil {
+		switch {
+		case IsBtcDepthGateUnavailable(err):
+			if n.allowLog("withdraw-confirm:depth-gate-unavailable:"+snap.txHash.String(), 60*time.Second) {
+				log.Warn("processWithdrawConfirm cannot evaluate the btc confirmation depth, withholding submission (fail-closed)",
+					"btcTxHash", snap.txHash.String(), "err", err)
+			}
+		case IsWaitingForBtcConfirmDepth(err):
+			if n.allowLog("withdraw-confirm:depth-wait:"+snap.txHash.String(), 30*time.Second) {
+				log.Debug("processWithdrawConfirm waiting for btc confirmation depth, retry later",
+					"btcTxHash", snap.txHash.String(), "err", err)
+			}
+		default:
+			log.Error("processWithdrawConfirm check depth", "btcTxHash", snap.txHash.String(), "err", err)
+		}
+		return false
+	}
+	// Invalidate a cached Confirm tx if the BTC pending block changed (reorg): never submit a
+	// stale SPV proof built for an orphaned block.
+	if confirm.confirmTx != nil && !withdrawConfirmMatchesBlock(confirm.confirmTx, snap) {
+		confirm.confirmTx = nil
+	}
 
 	if confirm.pendingTxBlockIndex == nil {
-		confirm.pendingTxBlockIndex = n.getPendingTxBlockIndex(confirm.btcPending.chain33WithdrawTxHash)
+		confirm.pendingTxBlockIndex = n.getPendingTxBlockIndex(snap.chain33WithdrawTxHash)
 	}
 
 	if confirm.confirmTx == nil {
-		confirm.confirmTx = n.buildWithdrawConfirm(confirm.btcPending, confirm.pendingTxBlockIndex)
+		confirm.confirmTx = n.buildWithdrawConfirmFromSnapshot(snap, confirm.pendingTxBlockIndex)
 	}
 	if confirm.confirmTx == nil {
 		return false
 	}
 	confirmHash := hex.EncodeToString(confirm.confirmTx.TxHash)
-	if state := n.getWithdrawState(confirm.confirmTx.GetTxHash()); bytes.Equal(state, withdrawStatusConfirmed) {
-		n.rgbx.pendingCache.removeTx(confirmHash)
-		n.bw.removePendingTx(pendingKeyOf(confirm.btcPending))
-		if err := n.clearWithdrawStickyUTXO(confirm.confirmTx.GetTxHash()); err != nil {
-			log.Error("processWithdrawConfirm clearWithdrawFirstInput", "confirmHash", confirmHash, "err", err)
-		}
-		n.dropSignedWithdrawTx(confirm.confirmTx.GetTxHash())
-		log.Debug("processWithdrawConfirm already confirmed local state", "confirmHash", confirmHash)
-		return true
-	}
 
 	// M1: RGB20 withdrawal confirms require a TSS threshold group signature over
 	// (burnTxHash, btcTxid, consignmentHash). Never submit an unsigned RGB20 confirm; BTC-class
@@ -1324,9 +1435,9 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 		if errors.Is(err, errWithdrawConfirmSignCooldown) {
 			log.Debug("processWithdrawConfirm waiting before next rgb20 confirm signing attempt",
 				"confirmHash", confirmHash)
-		} else if IsWaitingForMainChainForkActivation(err) {
-			log.Debug("processWithdrawConfirm waiting for main-chain fork activation, retry later",
-				"confirmHash", confirmHash)
+		} else if isWaitingForChainGate(err) {
+			log.Debug("processWithdrawConfirm waiting for main-chain fork activation or guardian membership, retry later",
+				"confirmHash", confirmHash, "err", err)
 		} else {
 			log.Error("processWithdrawConfirm sign rgb20 confirm failed, retry later",
 				"confirmHash", confirmHash, "err", err)
@@ -1336,28 +1447,53 @@ func (n *neutrinoClient) processWithdrawConfirm(confirm *confirmWithdraw) bool {
 
 	txHash, err := n.commitWithdrawConfirm(confirm.confirmTx, confirmHash)
 	if err != nil {
-		if IsWaitingForMainChainForkActivation(err) {
+		switch {
+		case IsWaitingForMainChainForkActivation(err):
 			log.Debug("processWithdrawConfirm waiting for main-chain fork activation, retry later",
 				"confirmHash", confirmHash)
-		} else {
+		case IsWaitingForGuardianNodeGroup(err):
+			if n.allowLog("withdraw-confirm:guardian-send-wait:"+confirmHash, 30*time.Second) {
+				log.Debug("processWithdrawConfirm waiting for guardian node group membership, retry later",
+					"confirmHash", confirmHash, "err", err)
+			}
+		case strings.Contains(err.Error(), "insufficient btc confirmations"):
+			if n.allowLog("withdraw-confirm:insufficient-confs:"+confirmHash, 30*time.Second) {
+				log.Debug("processWithdrawConfirm waiting for on-chain btc confirmations, retry later",
+					"confirmHash", confirmHash, "err", err)
+			}
+		default:
 			log.Error("processWithdrawConfirm commitWithdrawConfirm", "txHash", txHash, "confirmHash", confirmHash, "err", err)
 		}
 		return false
 	}
-	n.bw.removePendingTx(pendingKeyOf(confirm.btcPending))
+	n.bw.removePendingTx(snap.pendingKey())
 	if err := n.clearWithdrawStickyUTXO(confirm.confirmTx.GetTxHash()); err != nil {
 		log.Error("processWithdrawConfirm clearWithdrawFirstInput", "confirmHash", confirmHash, "err", err)
 	}
 	n.dropSignedWithdrawTx(confirm.confirmTx.GetTxHash())
 	log.Debug("processWithdrawConfirm success", "txHash", txHash,
-		"btcTxHash", confirm.btcPending.txHash.String(), "confirmHash", confirmHash)
+		"btcTxHash", snap.txHash.String(), "confirmHash", confirmHash)
 	n.rgb20.RecordEvent("withdraw.settled", confirmHash, map[string]any{
 		"chain33_tx_hash": confirmHash,
-		"btc_txid":        confirm.btcPending.txHash.String(),
+		"btc_txid":        snap.txHash.String(),
 		"confirm_tx_hash": txHash,
 	})
 	return true
 
+}
+
+// withdrawConfirmMatchesBlock reports whether the cached Confirm tx proof still matches the
+// pending tx's current BTC block snapshot; a block hash/height change means a reorg invalidated it.
+func withdrawConfirmMatchesBlock(confirmTx *rtypes.ConfirmTx, snap btcPendingSnapshot) bool {
+	if confirmTx == nil {
+		return false
+	}
+	proof := confirmTx.GetBtcTxProof()
+	if proof == nil {
+		return false
+	}
+	return proof.GetBlockHash() == snap.blockHash.String() &&
+		proof.GetBlockHeight() == uint64(snap.blockHeight)
 }
 
 // buildNativeConfirmBtcTxProof 构造原生资产 Confirm 交易的 BTC Merkle 证明

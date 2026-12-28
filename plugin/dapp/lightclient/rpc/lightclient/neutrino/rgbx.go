@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -24,6 +25,8 @@ type rgbx struct {
 	commitTxKey              crypto.PrivKey
 	pendingTxConfirmedHeight int64
 	pendingTxPullHeight      int64
+	confirmedHeightMu        sync.Mutex
+	pullCursorResetChan      chan int64
 
 	lock          sync.RWMutex
 	pendingCache  *pendingTxCache
@@ -57,7 +60,50 @@ func newRGBX() *rgbx {
 	r.pendingCache = newPendingTxCache(128)
 	r.rescanChan = make(chan *utxoRescanInfo, 1024)
 	r.commitChan = make(chan *utxoSpendInfo, 1024)
+	r.pullCursorResetChan = make(chan int64, 1)
 	return r
+}
+
+func saneConfirmedHeight(height int64) int64 {
+	if height < 0 || height >= math.MaxInt64-1 {
+		return 0
+	}
+	return height
+}
+
+// setLoadedConfirmedHeight stores the chain's confirmed-height value loaded during start
+// under confirmedHeightMu and clamps a poisoned cursor before pullPendingTx can use it.
+func (r *rgbx) setLoadedConfirmedHeight(height int64) {
+	r.confirmedHeightMu.Lock()
+	defer r.confirmedHeightMu.Unlock()
+	sane := saneConfirmedHeight(height)
+	r.pendingTxConfirmedHeight = sane
+	if sane > 0 {
+		r.pendingTxPullHeight = sane + 1
+	} else {
+		r.pendingTxPullHeight = 0
+	}
+}
+
+func (r *rgbx) currentPullHeight() int64 {
+	r.confirmedHeightMu.Lock()
+	defer r.confirmedHeightMu.Unlock()
+	return saneConfirmedHeight(r.pendingTxPullHeight)
+}
+
+func (r *rgbx) notifyPullCursorReset(startHeight int64) {
+	ch := r.pullCursorResetChan
+	if ch == nil {
+		return
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- startHeight:
+	default:
+	}
 }
 
 func (r *rgbx) start(cli *neutrinoClient) {
@@ -76,10 +122,7 @@ func (r *rgbx) start(cli *neutrinoClient) {
 				return false
 			}
 			if height := cli.getRgbxConfirmedHeight(); height != nil {
-				r.pendingTxConfirmedHeight = height.GetData()
-				if r.pendingTxConfirmedHeight > 0 {
-					r.pendingTxPullHeight = height.GetData() + 1
-				}
+				r.setLoadedConfirmedHeight(height.GetData())
 				return true
 			}
 			return false
@@ -113,7 +156,7 @@ func (r *rgbx) start(cli *neutrinoClient) {
 func (r *rgbx) pullPendingTx() {
 	ticker := time.NewTicker(time.Second * 10)
 	req := &rtypes.ReqListPendingTx{
-		StartHeight: r.pendingTxPullHeight,
+		StartHeight: r.currentPullHeight(),
 		StartIndex:  0,
 		Count:       128,
 	}
@@ -122,6 +165,11 @@ func (r *rgbx) pullPendingTx() {
 
 		case <-r.client.ctx.Done():
 			return
+		case startHeight := <-r.pullCursorResetChan:
+			if startHeight >= 0 && startHeight < req.StartHeight {
+				req.StartHeight = startHeight
+				req.StartIndex = 0
+			}
 		case <-ticker.C:
 			if err := r.client.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
 				continue
@@ -224,6 +272,15 @@ func (r *rgbx) rescanUtxo(info *utxoRescanInfo) (success bool) {
 			"confirmedHeight", info.confirmedHeight, "utxo", info.outPointStr)
 		return false
 	}
+	// Local B + N - 1 depth gate for the UTXO confirm proof.
+	if err := r.client.checkBtcUtxoConfirmDepth(spendReport.SpendingTxHeight); err != nil {
+		info.confirmedHeight = bestBlk.Height + 1
+		if IsBtcDepthGateUnavailable(err) && r.client.allowLog("rescanUtxo:depth-gate-unavailable:"+info.pendingTxHash, 60*time.Second) {
+			log.Warn("rescanUtxo cannot evaluate the btc confirmation depth, withholding confirm (fail-closed)",
+				"pendingTxHash", info.pendingTxHash, "height", spendReport.SpendingTxHeight, "err", err)
+		}
+		return false
+	}
 
 	// 获取 spending tx 所在区块的 block hash
 	var blockHash chainhash.Hash
@@ -294,12 +351,65 @@ func (r *rgbx) mayTimeout(info *utxoRescanInfo) bool {
 	return true
 }
 
+// confirmedBlockHeightForConfirm returns the safe ConfirmedBlockHeight value for a new Confirm
+// tx. When pendingCache is non-empty it ALWAYS returns the lowest cached pending height - 1
+// (clamped >=0), even if that is lower than a previously loaded value: this heals a localdb
+// that was already poisoned (e.g. MaxInt64-1) and never lets the value exceed the earliest
+// unfinished pending height - 1. When the cache is empty (for example after a restart, a wallet
+// rescan can replay a mined payout before pullPendingTx has populated the cache) it must NOT
+// compute MaxInt64-1: keep the last known sane (>=0) confirmed height instead.
+func (r *rgbx) confirmedBlockHeightForConfirm() int64 {
+	r.confirmedHeightMu.Lock()
+	prev := r.pendingTxConfirmedHeight
+	poisoned := prev < 0 || prev >= math.MaxInt64-1
+	var result int64
+	var resetStart int64
+	needReset := false
+	if minHeight, ok := r.pendingCache.minPendingHeight(); ok {
+		candidate := minHeight - 1
+		if candidate < 0 {
+			candidate = 0
+		}
+		r.pendingTxConfirmedHeight = candidate
+		result = candidate
+		if candidate > 0 {
+			r.pendingTxPullHeight = candidate + 1
+		} else {
+			r.pendingTxPullHeight = 0
+		}
+		if poisoned || candidate < prev {
+			resetStart = r.pendingTxPullHeight
+			needReset = true
+		}
+	} else {
+		sane := saneConfirmedHeight(prev)
+		if sane != prev {
+			needReset = true
+			resetStart = 0
+			if sane > 0 {
+				resetStart = sane + 1
+			}
+		}
+		r.pendingTxConfirmedHeight = sane
+		if sane > 0 {
+			r.pendingTxPullHeight = sane + 1
+		} else {
+			r.pendingTxPullHeight = 0
+		}
+		result = sane
+	}
+	r.confirmedHeightMu.Unlock()
+	if needReset {
+		r.notifyPullCursorReset(resetStart)
+	}
+	return result
+}
+
 func (r *rgbx) createConfirmPayload(info *utxoSpendInfo, pendTx *rtypes.PendingTx) (*rtypes.ConfirmTx, error) {
 
-	minPendingHeight := r.pendingCache.getMinPendingHeight()
 	confirm := &rtypes.ConfirmTx{
 		ActionType:           pendTx.ActionType,
-		ConfirmedBlockHeight: minPendingHeight - 1,
+		ConfirmedBlockHeight: r.confirmedBlockHeightForConfirm(),
 		TxBlockHeight:        pendTx.TxBlockHeight,
 		TxIndex:              pendTx.TxIndex,
 		TxHash:               pendTx.TxHash,
@@ -353,6 +463,9 @@ func (r *rgbx) createConfirmPayload(info *utxoSpendInfo, pendTx *rtypes.PendingT
 }
 
 func (r *rgbx) commitPendingTx(request *confirmRequest) error {
+	if request == nil || request.spendingInfo == nil {
+		return fmt.Errorf("invalid confirm request")
+	}
 
 	confirmHash := request.spendingInfo.pendingTxHash
 	if request.pendTx != nil && request.pendTx.GetActionType() == rtypes.TyWithdrawAsset {
@@ -363,6 +476,14 @@ func (r *rgbx) commitPendingTx(request *confirmRequest) error {
 	if err := r.client.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
 		return err
 	}
+	if err := r.client.requireGuardianMembershipReady(); err != nil {
+		return err
+	}
+	if !request.spendingInfo.timeout {
+		if err := r.client.checkBtcUtxoConfirmDepth(request.spendingInfo.spendingHeight); err != nil {
+			return err
+		}
+	}
 	confirm, err := r.createConfirmPayload(request.spendingInfo, request.pendTx)
 	if err != nil {
 		log.Error("commitPendingTx createConfirmPayload", "confirmHash", confirmHash, "err", err)
@@ -370,8 +491,11 @@ func (r *rgbx) commitPendingTx(request *confirmRequest) error {
 	}
 	txHash, err := r.client.submitMainChainTx(rtypes.RgbxX, rtypes.NameConfirmAction, confirm)
 	if err != nil && !strings.Contains(err.Error(), "already confirmed") {
-		if IsWaitingForMainChainForkActivation(err) {
+		if isWaitingForChainGate(err) {
 			return err
+		}
+		if strings.Contains(err.Error(), "insufficient btc confirmations") {
+			return fmt.Errorf("%w: %v", ErrWaitingForBtcConfirmDepth, err)
 		}
 		log.Error("commitPendingTx submitMainChainTx", "txHash", txHash, "confirmHash", confirmHash, "err", err)
 		return err
@@ -385,6 +509,22 @@ func (r *rgbx) commitPendingTx(request *confirmRequest) error {
 type confirmRequest struct {
 	spendingInfo *utxoSpendInfo
 	pendTx       *rtypes.PendingTx
+}
+
+func (r *rgbx) logCommitPendingTxErr(event, confirmHash string, err error) {
+	switch {
+	case IsBtcDepthGateUnavailable(err):
+		if r.client.allowLog("utxo-confirm:depth-gate-unavailable:"+confirmHash, 60*time.Second) {
+			log.Warn(event+" cannot evaluate the btc confirmation depth, withholding confirm (fail-closed)",
+				"confirmHash", confirmHash, "err", err)
+		}
+	case isWaitingForChainGate(err) || IsWaitingForBtcConfirmDepth(err):
+		if r.client.allowLog("utxo-confirm:wait:"+confirmHash+":"+tssWaitLogCategory(err), 30*time.Second) {
+			log.Debug(event+" waiting, retry later", "confirmHash", confirmHash, "err", err)
+		}
+	default:
+		log.Error(event, "confirmHash", confirmHash, "err", err)
+	}
 }
 
 func (r *rgbx) handleCommitPendingTx() {
@@ -405,12 +545,7 @@ func (r *rgbx) handleCommitPendingTx() {
 			}
 			request := &confirmRequest{spendingInfo: info, pendTx: pendTx}
 			if err := r.commitPendingTx(request); err != nil {
-				if IsWaitingForMainChainForkActivation(err) {
-					log.Debug("handleCommitPendingTx waiting for main-chain fork activation,",
-						"confirmHash", info.pendingTxHash)
-				} else {
-					log.Error("handleCommitPendingTx commitPendingTx", "confirmHash", info.pendingTxHash, "err", err)
-				}
+				r.logCommitPendingTxErr("handleCommitPendingTx commitPendingTx", info.pendingTxHash, err)
 				retryList = append(retryList, request)
 			}
 
@@ -419,12 +554,7 @@ func (r *rgbx) handleCommitPendingTx() {
 			retryList = retryList[:0]
 			for _, request := range tempRequests {
 				if err := r.commitPendingTx(request); err != nil {
-					if IsWaitingForMainChainForkActivation(err) {
-						log.Debug("handleCommitPendingTx waiting for main-chain fork activation on retry",
-							"confirmHash", request.spendingInfo.pendingTxHash)
-					} else {
-						log.Error("handleCommitPendingTx retry", "confirmHash", request.spendingInfo.pendingTxHash, "commitPendingTx err", err)
-					}
+					r.logCommitPendingTxErr("handleCommitPendingTx retry", request.spendingInfo.pendingTxHash, err)
 					retryList = append(retryList, request)
 				}
 			}

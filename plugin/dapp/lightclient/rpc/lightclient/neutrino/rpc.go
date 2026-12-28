@@ -1,10 +1,12 @@
 package neutrino
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/33cn/chain33/types"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
@@ -15,15 +17,24 @@ func (n *neutrinoClient) getCrossChainInfo(symbol string) *rtypes.CrossChainInfo
 	if symbol == "" {
 		symbol = rtypes.BTCSymbol
 	}
+	parent := n.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, mainChainQueryTimeout)
+	defer cancel()
 	req := &types.ReqString{Data: symbol}
-	reply, err := n.mainChainGrpc.QueryChain(n.ctx, &types.ChainExecutor{
+	reply, err := n.mainChainGrpc.QueryChain(ctx, &types.ChainExecutor{
 		Driver:   rtypes.RgbxX,
 		FuncName: "GetCrossChainInfo",
 		Param:    types.Encode(req),
 	})
 
 	if err != nil || !reply.GetIsOk() {
-		log.Error("getCrossChainInfo", "msg", string(reply.GetMsg()), "query err", err)
+		if n.allowLog("getCrossChainInfo", 30*time.Second) {
+			log.Warn("getCrossChainInfo query failed, retry later",
+				"msg", string(reply.GetMsg()), "query err", err)
+		}
 		return nil
 	}
 
@@ -31,7 +42,9 @@ func (n *neutrinoClient) getCrossChainInfo(symbol string) *rtypes.CrossChainInfo
 
 	err = types.Decode(reply.GetMsg(), msg)
 	if err != nil {
-		log.Error("getValidatorPubKeys", "decode err", err)
+		if n.allowLog("getCrossChainInfo:decode", 30*time.Second) {
+			log.Warn("getCrossChainInfo decode err", "err", err)
+		}
 		return nil
 	}
 
@@ -102,6 +115,13 @@ func (n *neutrinoClient) sendTx2MainChain(tx *types.Transaction) error {
 		if isDuplicateDepositProofMessage(status.Convert(err).Message()) ||
 			isDuplicateDepositProofMessage(err.Error()) {
 			return rtypes.ErrDuplicateDepositProof
+		}
+	}
+	// Guardian node-group membership can be temporarily missing/rebuilt on chain; surface it as
+	// a waiting sentinel so callers keep their queues and log without ERROR spam.
+	if err != nil {
+		if classified := classifyGuardianNotReady(err); IsWaitingForGuardianNodeGroup(classified) {
+			return classified
 		}
 	}
 	return err
@@ -223,6 +243,15 @@ func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload t
 	if err := n.requireMainChainForkActiveForExec(exec); err != nil {
 		return "", err
 	}
+	// Best-effort guardian membership pre-check: avoid creating/signing a tx the executor will
+	// reject while the guardian node group is not ready or this committer is not a member yet.
+	if err := n.requireGuardianMembershipReady(); err != nil {
+		if n.allowLog("submitMainChainTx:guardian-wait:"+exec+":"+action, 30*time.Second) {
+			log.Info("submitMainChainTx waiting for guardian node group membership, retry later",
+				"exec", exec, "action", action, "err", err)
+		}
+		return "", err
+	}
 	tx, err := n.createTx(exec, action, types.Encode(payload))
 	if err != nil {
 		log.Error("submitMainChainTx", "createTx err", err)
@@ -240,6 +269,13 @@ func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload t
 	}
 	err = n.sendTx2MainChain(tx)
 	if err != nil {
+		if IsWaitingForGuardianNodeGroup(err) {
+			if n.allowLog("submitMainChainTx:guardian-send-wait:"+exec+":"+action, 30*time.Second) {
+				log.Info("submitMainChainTx waiting for guardian node group membership, retry later",
+					"exec", exec, "action", action, "txHash", txHash, "err", err)
+			}
+			return "", err
+		}
 		log.Error("submitMainChainTx", "txHash", txHash, "sendTx2MainChain err", err)
 		return "", err
 	}
@@ -247,9 +283,17 @@ func (n *neutrinoClient) submitMainChainTx(exec string, action string, payload t
 }
 
 func (n *neutrinoClient) getMainChainHeight() int64 {
-	reply, err := n.mainChainGrpc.GetLastHeader(n.ctx, &types.ReqNil{})
+	parent := n.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, mainChainQueryTimeout)
+	defer cancel()
+	reply, err := n.mainChainGrpc.GetLastHeader(ctx, &types.ReqNil{})
 	if err != nil {
-		log.Error("getMainChainHeight", "query err", err)
+		if n.allowLog("getMainChainHeight", 30*time.Second) {
+			log.Warn("getMainChainHeight query failed, retry later", "err", err)
+		}
 		return 0
 	}
 	return reply.GetHeight()

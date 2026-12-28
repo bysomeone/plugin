@@ -973,9 +973,9 @@ func (t *tssService) submitRotationApplyForSymbols(mat *generationKeyMaterial, s
 		}
 		hash, err := submit(rtypes.RgbxX, rtypes.NameThresholdRotationApplyAction, payload)
 		if err != nil {
-			if IsWaitingForMainChainForkActivation(err) {
-				log.Debug("submitRotationApply waiting for main-chain fork activation",
-					"symbol", symbol, "generation", mat.Generation)
+			if isWaitingForChainGate(err) {
+				log.Debug("submitRotationApply waiting for main-chain fork activation or guardian membership",
+					"symbol", symbol, "generation", mat.Generation, "err", err)
 			} else {
 				log.Error("submitRotationApply failed", "symbol", symbol, "generation", mat.Generation, "err", err)
 			}
@@ -1481,12 +1481,17 @@ func (t *tssService) runDKGForGeneration(gen uint64) {
 	var dkgResult *cggmp.DKGResult
 	var err error
 	for {
+		if !t.waitForConfiguredPeers("dkg") {
+			return
+		}
 		dkgResult, err = cggmp.ProcessDKG(t.cfg.Peers, t.cfg.Threshold, t.cfg.Rank,
 			dkgSessionNameForGeneration(gen), cggmp.WithTimeout(tssDKGTimeout))
 		if err == nil {
 			break
 		}
-		log.Error("runDKGForGeneration ProcessDKG retry", "generation", gen, "err", err)
+		if t.allowLog("runDKGForGeneration:retry", 30*time.Second) {
+			log.Error("runDKGForGeneration ProcessDKG retry", "generation", gen, "err", err)
+		}
 		time.Sleep(time.Minute)
 	}
 	mat, err := t.buildGenerationMaterial(gen, dkgResult, nil)

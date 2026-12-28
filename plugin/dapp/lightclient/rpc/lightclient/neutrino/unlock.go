@@ -86,8 +86,9 @@ func (n *neutrinoClient) handleUnrecoverableRgb20Withdraw(p *rtypes.PendingTx, c
 	log.Error("withdrawalProcessor rgb20 withdraw UNRECOVERABLE, requesting unlock (refund)",
 		"txHash", txHash, "assetSymbol", p.GetAssetSymbol(), "class", class, "err", cause)
 	if err := n.tryUnlockWithdraw(p); err != nil {
-		if IsWaitingForMainChainForkActivation(err) {
-			log.Debug("withdrawalProcessor unlock waiting for main-chain fork activation", "txHash", txHash)
+		if isWaitingForChainGate(err) {
+			log.Debug("withdrawalProcessor unlock waiting for main-chain fork activation or guardian membership",
+				"txHash", txHash, "err", err)
 		} else {
 			log.Error("withdrawalProcessor unlock failed, will retry", "txHash", txHash, "err", err)
 		}

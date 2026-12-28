@@ -185,6 +185,8 @@ type btcWallet struct {
 	// coinbaseTxFn 可选：注入按 blockHash 获取 coinbase 原始交易（non-witness 序列化）
 	// 的实现（默认走 rpcClient.GetBlock），仅测试用。
 	coinbaseTxFn func(*chainhash.Hash) ([]byte, error)
+	// blockHeaderVerboseFn 可选：注入 getblockheader(verbose) 实现（默认走 rpcClient），仅测试用。
+	blockHeaderVerboseFn func(*chainhash.Hash) (*btcjson.GetBlockHeaderVerboseResult, error)
 	// txVerboseFn 可选：注入 getrawtransaction(verbose) 实现（默认走 rpcClient），仅测试用。
 	txVerboseFn func(*chainhash.Hash) (*btcjson.TxRawResult, error)
 	// selectInputsFn 可选：注入提现输入的选择与锁定（默认走钱包 listUnspent + LeaseOutput），仅测试用。
@@ -1079,19 +1081,29 @@ func (b *btcWallet) updateTransactionConfirmations() {
 		if pending == nil {
 			continue
 		}
-		if pending.blockHeight <= 0 && !pending.notified {
+		snap := b.snapshotPending(pending)
+		if snap.blockHeight <= 0 && !snap.notified {
 			b.resolvePendingBlockFromChain(key.txHash, pending)
+			snap = b.snapshotPending(pending)
 		}
-		if pending.blockHeight > 0 && bestHeight > 0 {
-			pending.confirmations = bestHeight - pending.blockHeight + 1
-		}
-		// 如果达到要求的确认数，发送通知
-		if !pending.notified && pending.confirmations >= b.requiredConfs {
-			log.Debug("updateTransactionConfirmations ready for notification", "txHash", key.txHash.String(),
-				"depositAddress", key.depositAddress, "type", pending.txType,
-				"confirmations", pending.confirmations, "required", b.requiredConfs)
-			b.sendTransactionNotification(key.txHash, pending)
-			pending.notified = true
+		if snap.blockHeight > 0 && bestHeight > 0 {
+			b.pendingMu.Lock()
+			if pending.blockHeight > 0 {
+				pending.confirmations = bestHeight - pending.blockHeight + 1
+			}
+			conf := pending.confirmations
+			notified := pending.notified
+			b.pendingMu.Unlock()
+			// 如果达到要求的确认数，发送通知
+			if !notified && conf >= b.requiredConfs {
+				log.Debug("updateTransactionConfirmations ready for notification", "txHash", key.txHash.String(),
+					"depositAddress", key.depositAddress, "type", pending.txType,
+					"confirmations", conf, "required", b.requiredConfs)
+				b.sendTransactionNotification(key.txHash, pending)
+				b.pendingMu.Lock()
+				pending.notified = true
+				b.pendingMu.Unlock()
+			}
 		}
 
 	}
@@ -1122,14 +1134,17 @@ func (b *btcWallet) txVerboseEndpoint() func(*chainhash.Hash) (*btcjson.TxRawRes
 // deeply mined. Fall back to a direct node lookup so confirmation does not depend on that stream.
 // Only unconfirmed entries are queried, and the wallet path keeps precedence whenever it runs.
 func (b *btcWallet) resolvePendingBlockFromChain(txHash chainhash.Hash, pending *btcPendingTx) {
-	if pending == nil || pending.blockHeight > 0 {
+	if pending == nil {
 		return
 	}
 	now := time.Now()
-	if now.Before(pending.nextResolveAt) {
+	b.pendingMu.Lock()
+	if pending.blockHeight > 0 || pending.notified || now.Before(pending.nextResolveAt) {
+		b.pendingMu.Unlock()
 		return
 	}
 	pending.nextResolveAt = now.Add(pendingResolveInterval)
+	b.pendingMu.Unlock()
 
 	verbose := b.txVerboseEndpoint()
 	if verbose == nil {
@@ -1151,8 +1166,12 @@ func (b *btcWallet) resolvePendingBlockFromChain(txHash chainhash.Hash, pending 
 	if err != nil || block == nil || block.Height <= 0 {
 		return
 	}
-	pending.blockHeight = int32(block.Height)
-	pending.blockHash = *blockHash
+	b.pendingMu.Lock()
+	if pending.blockHeight <= 0 {
+		pending.blockHeight = int32(block.Height)
+		pending.blockHash = *blockHash
+	}
+	b.pendingMu.Unlock()
 	log.Info("resolvePendingBlockFromChain filled a pending tx the wallet notify stream missed",
 		"txHash", txHash.String(), "blockHeight", block.Height, "type", pending.txType)
 }
@@ -1198,6 +1217,125 @@ func (b *btcWallet) removePendingTx(key btcPendingKey) {
 
 // pendingTxByHash returns any pending entry for txHash (deposits can have several, one per
 // deposit address). Used by callers that only need the transaction bytes.
+// blockHeaderVerboseEndpoint returns the getblockheader implementation to use, if any.
+func (b *btcWallet) blockHeaderVerboseEndpoint() func(*chainhash.Hash) (*btcjson.GetBlockHeaderVerboseResult, error) {
+	if b.blockHeaderVerboseFn != nil {
+		return b.blockHeaderVerboseFn
+	}
+	if b.rpcClient != nil {
+		return b.rpcClient.GetBlockHeaderVerbose
+	}
+	return nil
+}
+
+// pendingBlockHeight snapshots a pending tx's current block height/hash under the pending lock.
+func (b *btcWallet) pendingBlockHeight(txHash chainhash.Hash) (int32, chainhash.Hash, bool) {
+	b.pendingMu.RLock()
+	defer b.pendingMu.RUnlock()
+	for key, pending := range b.pendingTxs {
+		if key.txHash == txHash && pending != nil && pending.blockHeight > 0 {
+			return pending.blockHeight, pending.blockHash, true
+		}
+	}
+	return 0, chainhash.Hash{}, false
+}
+
+// btcPendingSnapshot is an immutable locked copy of a pending tx used to build proofs and
+// payloads without racing the monitor goroutine's block/confirmation updates.
+type btcPendingSnapshot struct {
+	tx                    *wire.MsgTx
+	submitTime            time.Time
+	notified              bool
+	confirmations         int32
+	blockHeight           int32
+	blockHash             chainhash.Hash
+	txHash                chainhash.Hash
+	txType                string
+	depositAmount         btcutil.Amount
+	withdrawAmount        btcutil.Amount
+	chain33DepositAddress string
+	depositPkScript       []byte
+	depositGeneration     uint64
+	withdrawAddress       string
+	chain33WithdrawTxHash []byte
+}
+
+func snapshotOfPending(pending *btcPendingTx) btcPendingSnapshot {
+	if pending == nil {
+		return btcPendingSnapshot{}
+	}
+	return btcPendingSnapshot{
+		tx:                    pending.tx,
+		submitTime:            pending.submitTime,
+		notified:              pending.notified,
+		confirmations:         pending.confirmations,
+		blockHeight:           pending.blockHeight,
+		blockHash:             pending.blockHash,
+		txHash:                pending.txHash,
+		txType:                pending.txType,
+		depositAmount:         pending.depositAmount,
+		withdrawAmount:        pending.withdrawAmount,
+		chain33DepositAddress: pending.chain33DepositAddress,
+		depositPkScript:       append([]byte(nil), pending.depositPkScript...),
+		depositGeneration:     pending.depositGeneration,
+		withdrawAddress:       pending.withdrawAddress,
+		chain33WithdrawTxHash: append([]byte(nil), pending.chain33WithdrawTxHash...),
+	}
+}
+
+// pendingTx builds a fresh btcPendingTx from the snapshot (never a whole-struct copy of a live
+// shared pending object).
+func (snap btcPendingSnapshot) pendingTx() *btcPendingTx {
+	return &btcPendingTx{
+		tx:                    snap.tx,
+		submitTime:            snap.submitTime,
+		notified:              snap.notified,
+		confirmations:         snap.confirmations,
+		blockHeight:           snap.blockHeight,
+		blockHash:             snap.blockHash,
+		txHash:                snap.txHash,
+		txType:                snap.txType,
+		depositAmount:         snap.depositAmount,
+		withdrawAmount:        snap.withdrawAmount,
+		chain33DepositAddress: snap.chain33DepositAddress,
+		depositPkScript:       append([]byte(nil), snap.depositPkScript...),
+		depositGeneration:     snap.depositGeneration,
+		withdrawAddress:       snap.withdrawAddress,
+		chain33WithdrawTxHash: append([]byte(nil), snap.chain33WithdrawTxHash...),
+	}
+}
+
+func (snap btcPendingSnapshot) pendingKey() btcPendingKey {
+	return pendingKeyOf(snap.pendingTx())
+}
+
+// snapshotPending reads all fields of a pending tx under pendingMu.
+func (b *btcWallet) snapshotPending(pending *btcPendingTx) btcPendingSnapshot {
+	if pending == nil {
+		return btcPendingSnapshot{}
+	}
+	if b == nil {
+		return snapshotOfPending(pending)
+	}
+	b.pendingMu.RLock()
+	defer b.pendingMu.RUnlock()
+	return snapshotOfPending(pending)
+}
+
+func (b *btcWallet) snapshotPendingByHash(txHash chainhash.Hash) (btcPendingSnapshot, bool) {
+	if b == nil {
+		return btcPendingSnapshot{}, false
+	}
+	b.pendingMu.RLock()
+	defer b.pendingMu.RUnlock()
+	for key, pending := range b.pendingTxs {
+		if key.txHash == txHash && pending != nil {
+			return snapshotOfPending(pending), true
+		}
+	}
+	return btcPendingSnapshot{}, false
+}
+
 func (b *btcWallet) pendingTxByHash(txHash chainhash.Hash) *btcPendingTx {
 	b.pendingMu.RLock()
 	defer b.pendingMu.RUnlock()
@@ -2489,12 +2627,21 @@ func (b *btcWallet) buildTxExistenceProofWithCoinbase(pending *btcPendingTx) (*b
 	if pending == nil || pending.tx == nil {
 		return nil, fmt.Errorf("pending tx data missing")
 	}
-	if pending.blockHeight <= 0 {
+	return b.buildTxExistenceProofFromSnapshot(b.snapshotPending(pending))
+}
+
+// buildTxExistenceProofFromSnapshot builds the SPV proof (with coinbase branch) from a
+// consistent snapshot of a pending tx so a concurrent mutation cannot mix heights/blocks.
+func (b *btcWallet) buildTxExistenceProofFromSnapshot(snap btcPendingSnapshot) (*btcExistenceProof, error) {
+	if snap.tx == nil {
+		return nil, fmt.Errorf("pending tx data missing")
+	}
+	if snap.blockHeight <= 0 {
 		return nil, fmt.Errorf("invalid pending block height")
 	}
-	txHashStr := pending.tx.TxHash().String()
+	txHashStr := snap.txHash.String()
 	if fetch := b.blockVerboseEndpoint(); fetch != nil {
-		meta, err := b.blockCache.getOrLoad(pending.blockHash, func(hash chainhash.Hash) (*btcBlockMeta, error) {
+		meta, err := b.blockCache.getOrLoad(snap.blockHash, func(hash chainhash.Hash) (*btcBlockMeta, error) {
 			block, err := fetch(&hash)
 			if err != nil {
 				return nil, err
@@ -2518,17 +2665,17 @@ func (b *btcWallet) buildTxExistenceProofWithCoinbase(pending *btcPendingTx) (*b
 		})
 		if err != nil {
 			log.Error("buildTxExistenceProof GetBlockVerbose failed, fallback neutrino",
-				"txHash", txHashStr, "blockHash", pending.blockHash.String(), "err", err)
+				"txHash", txHashStr, "blockHash", snap.blockHash.String(), "err", err)
 		} else {
 			txs, txIndex, err := buildTxHashesFromVerbose(meta.txIDs, txHashStr)
 			if err != nil {
 				log.Error("buildTxExistenceProof buildTxHashesFromVerbose failed",
-					"txHash", txHashStr, "blockHash", pending.blockHash.String(), "err", err)
+					"txHash", txHashStr, "blockHash", snap.blockHash.String(), "err", err)
 				return nil, err
 			}
 			return &btcExistenceProof{
 				spv: buildBtcSpv(
-					txHashStr, pending.blockHash.String(), meta.time, uint64(meta.height), append([][]byte(nil), txs...), txIndex,
+					txHashStr, snap.blockHash.String(), meta.time, uint64(meta.height), append([][]byte(nil), txs...), txIndex,
 				),
 				coinbaseTxData:      meta.coinbaseTxData,
 				coinbaseMerkleProof: merkle.GetMerkleBranch(txs, 0),
@@ -2539,20 +2686,20 @@ func (b *btcWallet) buildTxExistenceProofWithCoinbase(pending *btcPendingTx) (*b
 	if b.chainClient == nil {
 		return nil, fmt.Errorf("btc block source unavailable")
 	}
-	block, err := b.chainClient.GetBlock(&pending.blockHash)
+	block, err := b.chainClient.GetBlock(&snap.blockHash)
 	if err != nil {
 		log.Error("buildTxExistenceProof GetBlock failed",
-			"txHash", txHashStr, "blockHash", pending.blockHash.String(), "err", err)
+			"txHash", txHashStr, "blockHash", snap.blockHash.String(), "err", err)
 		return nil, err
 	}
 	if block == nil || len(block.Transactions) == 0 {
 		return nil, fmt.Errorf("block has no transactions")
 	}
 
-	txs, txIndex, err := buildTxHashesFromBlockTxs(block.Transactions, pending.txHash)
+	txs, txIndex, err := buildTxHashesFromBlockTxs(block.Transactions, snap.txHash)
 	if err != nil {
 		log.Error("buildTxExistenceProof buildTxHashesFromBlockTxs failed",
-			"txHash", txHashStr, "blockHash", pending.blockHash.String(), "err", err)
+			"txHash", txHashStr, "blockHash", snap.blockHash.String(), "err", err)
 		return nil, err
 	}
 	coinbaseTxData, err := btcproof.SerializeNoWitness(block.Transactions[0])
@@ -2564,7 +2711,7 @@ func (b *btcWallet) buildTxExistenceProofWithCoinbase(pending *btcPendingTx) (*b
 	}
 	return &btcExistenceProof{
 		spv: buildBtcSpv(
-			txHashStr, pending.blockHash.String(), block.Header.Timestamp.Unix(), uint64(pending.blockHeight), append([][]byte(nil), txs...), txIndex,
+			txHashStr, snap.blockHash.String(), block.Header.Timestamp.Unix(), uint64(snap.blockHeight), append([][]byte(nil), txs...), txIndex,
 		),
 		coinbaseTxData:      coinbaseTxData,
 		coinbaseMerkleProof: merkle.GetMerkleBranch(txs, 0),

@@ -37,14 +37,28 @@ func (p *pendingTxCache) removeTx(hash string) *rtypes.PendingTx {
 }
 
 func (p *pendingTxCache) getMinPendingHeight() int64 {
+	minHeight, ok := p.minPendingHeight()
+	if !ok {
+		return math.MaxInt64
+	}
+	return minHeight
+}
+
+// minPendingHeight returns the lowest pending tx block height and whether the cache is non-empty.
+func (p *pendingTxCache) minPendingHeight() (int64, bool) {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
+	if len(p.pendingCache) == 0 {
+		return 0, false
+	}
 	minHeight := int64(math.MaxInt64)
 	for _, tx := range p.pendingCache {
-		if tx.TxBlockHeight < minHeight {
+		if tx != nil && tx.TxBlockHeight < minHeight {
 			minHeight = tx.TxBlockHeight
 		}
 	}
-
-	return minHeight
+	if minHeight == math.MaxInt64 {
+		return 0, false
+	}
+	return minHeight, true
 }

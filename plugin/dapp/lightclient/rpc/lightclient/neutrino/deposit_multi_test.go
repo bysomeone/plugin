@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/lightninglabs/neutrino/headerfs"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -40,6 +41,8 @@ func newCommitDepositTestClient(t *testing.T, blockTxid string) (*neutrinoClient
 	chain.On("GetProperFee", mock.Anything, mock.Anything).Return(
 		&types.ReplyProperFee{ProperFee: 1000}, nil)
 	chain.On("GetFork", mock.Anything, mock.Anything).Return(&types.Int64{Data: 0}, nil)
+	chain.On("QueryChain", mock.Anything, mock.Anything).Return(
+		&types.Reply{IsOk: true, Msg: types.Encode(&types.Int64{Data: 6})}, nil)
 	chain.On("SendTransaction", mock.Anything, mock.Anything).Return(
 		func(_ context.Context, tx *types.Transaction, _ ...grpc.CallOption) (*types.Reply, error) {
 			dep := &rtypes.DepositAsset{}
@@ -65,7 +68,9 @@ func newCommitDepositTestClient(t *testing.T, blockTxid string) (*neutrinoClient
 		mainChainGrpc: chain,
 		commitSigner:  signer,
 		bw:            bw,
+		cfg:           config{BlockConfirmations: 3},
 	}
+	n.setBestBlock(&headerfs.BlockStamp{Height: 1000})
 	n.neutrinoCfg.Database = db
 	bw.client = n
 	return n, submitted

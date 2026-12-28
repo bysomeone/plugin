@@ -89,6 +89,18 @@ func (a *Adapter) ContractAssets(ctx context.Context) (map[string]ContractAsset,
 	if sc == nil {
 		return nil, fmt.Errorf("rgb20 sidecar is not connected, cannot read contract precisions")
 	}
+	return a.contractAssetsFrom(ctx, sc)
+}
+
+// contractAssetsFrom validates contract precisions against an explicit sidecar connection,
+// without requiring it to be published on the adapter yet (used by Connect before publishing).
+func (a *Adapter) contractAssetsFrom(ctx context.Context, sc *Sidecar) (map[string]ContractAsset, error) {
+	if len(a.cfg.Contracts) == 0 {
+		return nil, nil
+	}
+	if sc == nil {
+		return nil, fmt.Errorf("rgb20 sidecar is not connected, cannot read contract precisions")
+	}
 	resp, err := sc.ListAssets(ctx, &pb.ListAssetsRequest{})
 	if err != nil {
 		// 暂时性失败：交给调用方重试，不当成"合约不可用"。

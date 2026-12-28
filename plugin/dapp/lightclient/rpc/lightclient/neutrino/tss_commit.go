@@ -212,9 +212,9 @@ func (t *tssService) commitDKGToChainWith(ctx context.Context, payload *rtypes.C
 			}
 			hash, submitErr := submit(rtypes.RgbxX, rtypes.NameCommitDKGAction, payload)
 			if submitErr != nil {
-				if IsWaitingForMainChainForkActivation(submitErr) {
-					// Normal wait before activation: the gate already logged with rate limiting;
-					// do not count it as a stall/failure.
+				if isWaitingForChainGate(submitErr) {
+					// Normal wait before activation or guardian membership: the gate already
+					// logged with rate limiting; do not count it as a stall/failure.
 					break
 				}
 				if isTerminalDKGCommitError(submitErr) {

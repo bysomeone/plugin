@@ -409,6 +409,9 @@ type Adapter struct {
 	breaker *withdrawBreaker
 	// metrics 进程生命周期内的事件计数器（见 metrics.go）。
 	metrics *bridgeMetricCounters
+	// logMu/lastLog rate-limit repeated background logs (see rate_limit.go).
+	logMu   sync.Mutex
+	lastLog map[string]time.Time
 	// startedAt 适配器构造时间，用于快照的 uptime_seconds。
 	startedAt time.Time
 
@@ -421,6 +424,10 @@ type Adapter struct {
 
 	// withdrawMu 提现串行（一次只处理一笔，避免并发花同一 seal）。
 	withdrawMu sync.Mutex
+	// connectMu serializes sidecar Connect so the startup loop and poll reconnect path cannot
+	// create/leak duplicate connections. Also guards stopped and sidecar publication/close.
+	connectMu sync.Mutex
+	stopped   bool
 	// stickySealMu 串行 sticky seal 记录的「读-比对-写」（两个调用方各自都在提现串行区内，
 	// 这层锁只保证记录本身不会被交叉读改写）。**不可跨签名/构建调用持有**：它只保护记录。
 	stickySealMu sync.Mutex
@@ -487,6 +494,11 @@ func NewAdapter(cfg Config, store KVStore) (*Adapter, error) {
 // neutrino 包在侧车连上之后单独做（见 ensureCrossChainAssetPrecisions）—— 那一步要用到主链，
 // 不属于本适配器的职责。
 func (a *Adapter) Connect(ctx context.Context) error {
+	a.connectMu.Lock()
+	defer a.connectMu.Unlock()
+	if a.stopped {
+		return fmt.Errorf("rgb20 adapter stopped")
+	}
 	if a.sidecar.Load() != nil {
 		return nil
 	}
@@ -501,17 +513,16 @@ func (a *Adapter) Connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	a.sidecar.Store(sc)
-	precisions, err := a.ContractPrecisions(ctx)
+	// Validate contract precisions BEFORE publishing the connection, so callers can never observe
+	// an unverified sidecar via IsConnected()/Sidecar().
+	assets, err := a.contractAssetsFrom(ctx, sc)
 	if err != nil {
-		// 核对没过就把连接摘掉：`IsConnected()` 的语义必须是"连上**且精度已核对**"，否则所有
-		// 以它为入口的业务（提现/充值轮询）会在这段窗口里动钱。摘掉之后调用方要么重试
-		// （暂时性失败），要么 fail-closed 拒绝启动（静态分歧，见 ErrContractPrecisionUnusable）。
-		a.sidecar.CompareAndSwap(sc, nil)
+		_ = sc.Close()
 		return err
 	}
+	a.sidecar.Store(sc)
 	log.Info("Connect rgb20 sidecar connected, contract precisions verified",
-		"contracts", len(a.cfg.Contracts), "withDeclaredPrecision", len(precisions))
+		"contracts", len(a.cfg.Contracts), "withDeclaredPrecision", len(assets))
 	return nil
 }
 
@@ -658,10 +669,14 @@ func (a *Adapter) Start(ctx context.Context) error {
 func (a *Adapter) Stop() {
 	a.cancel()
 	a.wg.Wait()
+	a.connectMu.Lock()
+	a.stopped = true
+	sc := a.sidecar.Swap(nil)
+	a.connectMu.Unlock()
 	if a.events != nil {
 		a.events.stop()
 	}
-	if sc := a.sidecar.Load(); sc != nil {
+	if sc != nil {
 		_ = sc.Close()
 	}
 }

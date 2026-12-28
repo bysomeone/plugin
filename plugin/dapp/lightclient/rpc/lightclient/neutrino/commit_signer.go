@@ -100,25 +100,35 @@ func (s *commitSigner) initWalletKey(n *neutrinoClient) {
 				case <-ticker.C:
 					resp, err := n.chain33Api.ExecWalletFunc("wallet", "GetWalletStatus", &types.ReqNil{})
 					if err != nil {
-						log.Error("getKeyFromWallet", "GetWalletStatus err", err)
+						if n.allowLog("getKeyFromWallet:status", 30*time.Second) {
+							log.Warn("getKeyFromWallet GetWalletStatus failed, retry later", "err", err)
+						}
 						continue
 					}
 					if !resp.(*types.WalletStatus).GetIsHasSeed() {
-						log.Info("getKeyFromWallet, wait wallet save seed...")
+						if n.allowLog("getKeyFromWallet:wait-seed", 30*time.Second) {
+							log.Info("getKeyFromWallet, wait wallet save seed...")
+						}
 						continue
 					}
 					if resp.(*types.WalletStatus).GetIsWalletLock() {
-						log.Info("getKeyFromWallet, wait wallet unlock...")
+						if n.allowLog("getKeyFromWallet:wait-unlock", 30*time.Second) {
+							log.Info("getKeyFromWallet, wait wallet unlock...")
+						}
 						continue
 					}
 					resp, err = n.chain33Api.ExecWalletFunc("wallet", "DumpPrivkey", &types.ReqString{Data: s.commitAddr})
 					if err != nil {
-						log.Error("getKeyFromWallet", "addr", s.commitAddr, "dump priv key err", err)
+						if n.allowLog("getKeyFromWallet:dump", 30*time.Second) {
+							log.Warn("getKeyFromWallet dump priv key failed, retry later", "addr", s.commitAddr, "err", err)
+						}
 						continue
 					}
 					_, key, err := getPrivKey(secp256k1.Name, resp.(*types.ReplyString).Data)
 					if err != nil {
-						log.Error("getKeyFromWallet", "addr", s.commitAddr, "getPrivKey err", err)
+						if n.allowLog("getKeyFromWallet:parse", 30*time.Second) {
+							log.Warn("getKeyFromWallet getPrivKey failed, retry later", "addr", s.commitAddr, "err", err)
+						}
 						continue
 					}
 					s.commitKey = key

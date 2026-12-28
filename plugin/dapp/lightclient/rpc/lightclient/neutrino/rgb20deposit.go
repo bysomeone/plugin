@@ -15,6 +15,7 @@ import (
 	"github.com/33cn/plugin/plugin/dapp/lightclient/rpc/lightclient/neutrino/rgb20"
 	"github.com/33cn/plugin/plugin/dapp/rgbx/btcproof"
 	rtypes "github.com/33cn/plugin/plugin/dapp/rgbx/types"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -87,6 +88,63 @@ func (n *neutrinoClient) RgbxMinBtcConfirmations() (uint64, error) {
 	return uint64(data.GetData()), nil
 }
 
+// BtcDepositTxHeight returns the BTC block height of a confirmed deposit payment transaction
+// using the same source priority as BuildSpvProof: full-node RPC first
+// (getrawtransaction(verbose) + getblockheader(verbose)), falling back to the wallet's pending
+// cache if the RPC lookup fails. It lets the RGB20 deposit path run the local depth gate before
+// building the full SPV proof (merkle branch + full block fetch) on every 30s poll.
+func (n *neutrinoClient) BtcDepositTxHeight(txid string) (uint64, error) {
+	if txid == "" {
+		return 0, fmt.Errorf("empty txid")
+	}
+	hash, err := chainhash.NewHashFromStr(txid)
+	if err != nil {
+		return 0, fmt.Errorf("invalid txid: %w", err)
+	}
+	if n.bw == nil {
+		return 0, fmt.Errorf("btc wallet not initialized")
+	}
+	var rpcErr error
+	if txVerbose := n.bw.txVerboseEndpoint(); txVerbose != nil {
+		height, err := n.btcDepositHeightFromRPC(hash, txid, txVerbose)
+		if err == nil {
+			return height, nil
+		}
+		rpcErr = err
+	}
+	if height, _, ok := n.bw.pendingBlockHeight(*hash); ok {
+		return uint64(height), nil
+	}
+	if rpcErr != nil {
+		return 0, rpcErr
+	}
+	return 0, fmt.Errorf("btc deposit tx %s height unavailable: no full-node RPC or pending entry", txid)
+}
+
+func (n *neutrinoClient) btcDepositHeightFromRPC(hash *chainhash.Hash, txid string,
+	txVerbose func(*chainhash.Hash) (*btcjson.TxRawResult, error)) (uint64, error) {
+	raw, err := txVerbose(hash)
+	if err != nil {
+		return 0, fmt.Errorf("lookup deposit btc tx %s: %w", txid, err)
+	}
+	blockHash, err := btcVerboseBlockHash(raw)
+	if err != nil {
+		return 0, fmt.Errorf("lookup deposit btc tx %s: %w", txid, err)
+	}
+	headerFn := n.bw.blockHeaderVerboseEndpoint()
+	if headerFn == nil {
+		return 0, fmt.Errorf("btc deposit tx %s block header lookup unavailable", txid)
+	}
+	header, err := headerFn(&blockHash)
+	if err != nil {
+		return 0, fmt.Errorf("lookup deposit block header %s: %w", blockHash, err)
+	}
+	if header == nil || header.Height <= 0 {
+		return 0, fmt.Errorf("invalid deposit block height for %s", blockHash)
+	}
+	return uint64(header.Height), nil
+}
+
 // BuildSpvProof 构造 RGB 充值付款交易的存在性证明（SPV，对 lightclient 头）。
 // 优先用 BTC 全节点 RPC（GetRawTransactionVerbose 定位区块），否则回退到钱包 pending 缓存。
 func (n *neutrinoClient) BuildSpvProof(txid string) (*rgb20.SpvProof, error) {
@@ -103,13 +161,26 @@ func (n *neutrinoClient) BuildSpvProof(txid string) (*rgb20.SpvProof, error) {
 			return spv, nil
 		}
 	}
-	// 2) 回退：钱包 pending 缓存（充值交易若被跟踪）。
+	// 2) 回退：钱包 pending 缓存（充值交易若被跟踪），用锁内快照构建。
 	if n.bw != nil {
-		if pending := n.bw.pendingTxByHash(*hash); pending != nil && pending.tx != nil {
-			return n.buildSpvFromPending(pending)
+		if snap, ok := n.bw.snapshotPendingByHash(*hash); ok && snap.tx != nil {
+			return n.buildSpvFromPendingSnapshot(snap)
 		}
 	}
 	return nil, fmt.Errorf("build spv proof: rgb deposit tx %s not found (full-node RPC or pending cache required)", txid)
+}
+
+// btcVerboseBlockHash applies the shared confirmation check for both the SPV proof builder
+// and the lightweight deposit-height lookup.
+func btcVerboseBlockHash(raw *btcjson.TxRawResult) (chainhash.Hash, error) {
+	if raw == nil || raw.BlockHash == "" || raw.Confirmations <= 0 {
+		return chainhash.Hash{}, fmt.Errorf("tx not confirmed")
+	}
+	blockHash, err := chainhash.NewHashFromStr(raw.BlockHash)
+	if err != nil {
+		return chainhash.Hash{}, err
+	}
+	return *blockHash, nil
 }
 
 func (n *neutrinoClient) buildSpvFromRPC(txHash *chainhash.Hash) (*rgb20.SpvProof, error) {
@@ -117,14 +188,11 @@ func (n *neutrinoClient) buildSpvFromRPC(txHash *chainhash.Hash) (*rgb20.SpvProo
 	if err != nil {
 		return nil, err
 	}
-	if verboseTx.BlockHash == "" {
-		return nil, fmt.Errorf("tx not confirmed")
-	}
-	blockHash, err := chainhash.NewHashFromStr(verboseTx.BlockHash)
+	blockHash, err := btcVerboseBlockHash(verboseTx)
 	if err != nil {
 		return nil, err
 	}
-	block, err := n.bw.rpcClient.GetBlockVerbose(blockHash)
+	block, err := n.bw.rpcClient.GetBlockVerbose(&blockHash)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +208,7 @@ func (n *neutrinoClient) buildSpvFromRPC(txHash *chainhash.Hash) (*rgb20.SpvProo
 	if err != nil {
 		return nil, err
 	}
-	coinbaseTxData, err := n.bw.rawCoinbaseTx(*blockHash)
+	coinbaseTxData, err := n.bw.rawCoinbaseTx(blockHash)
 	if err != nil {
 		return nil, fmt.Errorf("fetch coinbase tx: %w", err)
 	}
@@ -165,19 +233,26 @@ func (n *neutrinoClient) buildSpvFromRPC(txHash *chainhash.Hash) (*rgb20.SpvProo
 }
 
 func (n *neutrinoClient) buildSpvFromPending(pending *btcPendingTx) (*rgb20.SpvProof, error) {
-	proof, err := n.bw.buildTxExistenceProofWithCoinbase(pending)
+	return n.buildSpvFromPendingSnapshot(n.bw.snapshotPending(pending))
+}
+
+func (n *neutrinoClient) buildSpvFromPendingSnapshot(snap btcPendingSnapshot) (*rgb20.SpvProof, error) {
+	if snap.tx == nil {
+		return nil, fmt.Errorf("pending tx data missing")
+	}
+	proof, err := n.bw.buildTxExistenceProofFromSnapshot(snap)
 	if err != nil {
 		return nil, err
 	}
 	spv := proof.spv
-	buf := bytes.NewBuffer(make([]byte, 0, pending.tx.SerializeSizeStripped()))
-	if err := pending.tx.SerializeNoWitness(buf); err != nil {
+	buf := bytes.NewBuffer(make([]byte, 0, snap.tx.SerializeSizeStripped()))
+	if err := snap.tx.SerializeNoWitness(buf); err != nil {
 		return nil, err
 	}
 	return &rgb20.SpvProof{
 		TxData:              buf.Bytes(),
-		BlockHash:           pending.blockHash.String(),
-		BlockHeight:         uint64(pending.blockHeight),
+		BlockHash:           snap.blockHash.String(),
+		BlockHeight:         uint64(snap.blockHeight),
 		TxIndex:             spv.GetTxIndex(),
 		MerkleProof:         spv.GetBranchProof(),
 		CoinbaseTxData:      proof.coinbaseTxData,

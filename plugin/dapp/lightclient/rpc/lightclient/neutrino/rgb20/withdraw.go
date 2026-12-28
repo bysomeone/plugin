@@ -115,7 +115,10 @@ type ValidateWithdrawRequest struct {
 	// 及 pending 金额核对，防止用另一金额的 invoice 顶替交付。
 	ExpectedInvoiceAmount int64
 	ExpectedClosedSeals   []string
-	MinSyncedHeight       uint64
+	// MinSyncedHeight is a BTC block height floor compared against the sidecar's BTC
+	// synced_height (getblockcount). It is not a chain33 height. Withdrawals have no BTC
+	// height reference and pass 0; deposits pass the payment tx height.
+	MinSyncedHeight uint64
 	// ExpectedWithdrawCommitment is the chain33 withdrawal burn tx hash that the BTC payout
 	// transaction must commit to via `rgbx:withdraw:<hash>` OP_RETURN (the transaction's only
 	// OP_RETURN; the RGB commitment itself lives in the vout-0 tapret P2TR host output, since
@@ -580,14 +583,17 @@ func (a *Adapter) Withdraw(ctx context.Context, req *WithdrawRequest) (result *W
 	// 自己的合法提现也拒掉（见 CheckSpentSeals 的注释）。
 	var stickySeals []string
 	valReq := &ValidateWithdrawRequest{
-		Psbt:                       rsp.Psbt,
-		Consignment:                rsp.Consignment,
-		ExpectedAmount:             req.Amount,
-		ExpectedPayout:             expectedPayout,
-		ExpectedRecipientSeal:      invoiceBinding.RecipientSealScript,
-		ExpectedAssetID:            contract.AssetID,
-		ExpectedInvoiceAmount:      invoiceBinding.Amount,
-		MinSyncedHeight:            uint64(req.TxBlockHeight),
+		Psbt:                  rsp.Psbt,
+		Consignment:           rsp.Consignment,
+		ExpectedAmount:        req.Amount,
+		ExpectedPayout:        expectedPayout,
+		ExpectedRecipientSeal: invoiceBinding.RecipientSealScript,
+		ExpectedAssetID:       contract.AssetID,
+		ExpectedInvoiceAmount: invoiceBinding.Amount,
+		// MinSyncedHeight is a BTC block height floor (sidecar synced_height is getblockcount).
+		// A chain33 withdrawal burn has no BTC height reference, and req.TxBlockHeight is a
+		// chain33 height — comparing the two was a unit mismatch, so no floor is applied here.
+		MinSyncedHeight:            0,
 		ExpectedWithdrawCommitment: req.Chain33TxHash,
 		FeeRate:                    feeRate,
 		MaxFeeRate:                 maxFeeRate,
@@ -1166,9 +1172,11 @@ func (a *Adapter) ValidateWithdrawPsbt(req *ValidateWithdrawRequest) error {
 	if cov.Spendable < req.ExpectedAmount {
 		return fmt.Errorf("withdraw amount exceeds sealed balance: sealed=%d expected=%d", cov.Spendable, req.ExpectedAmount)
 	}
-	// 同步高度门槛（HR-3）
+	// 同步高度门槛（HR-3）。MinSyncedHeight 是 BTC 区块高度（侧车 synced_height =
+	// getblockcount）：充值传付款交易高度；提现 burn 没有 BTC 高度基准，调用方传 0 跳过。
 	if v.SyncedHeight < req.MinSyncedHeight {
-		return fmt.Errorf("sidecar synced height too low: %d < %d", v.SyncedHeight, req.MinSyncedHeight)
+		return fmt.Errorf("%w: sidecar synced height too low: %d < %d",
+			errSidecarSyncPending, v.SyncedHeight, req.MinSyncedHeight)
 	}
 	// 全部交叉核对已通过：把「本笔实际花掉且被 consignment 关闭的 RGB seal 集合」交给调用方
 	// （签名节点据此做 sticky 核对 E9-B；协调者据此记账）。用同一份已验证事实，避免 TOCTOU。

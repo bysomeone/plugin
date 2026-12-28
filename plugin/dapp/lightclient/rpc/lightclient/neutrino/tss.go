@@ -373,6 +373,9 @@ func (t *tssService) init() {
 	var dkgResult *cggmp.DKGResult
 	var err error
 	for {
+		if !t.waitForConfiguredPeers("dkg") {
+			return
+		}
 		// peers 必须包含本节点，且各节点用同一份列表；threshold 由配置给定。
 		// 显式给 DKG 超时（理由见 tssDKGTimeout 的注释）。
 		//
@@ -506,7 +509,9 @@ func (t *tssService) waitSelfPeerId() {
 			t.selfPeerId = peers[len(peers)-1].Name
 			break
 		}
-		log.Debug("init tssService waitForSelfPeerId FetchConnectedPeers retry", "err", err)
+		if t.allowLog("waitSelfPeerId", 30*time.Second) {
+			log.Debug("init tssService waitForSelfPeerId FetchConnectedPeers retry", "err", err)
+		}
 		time.Sleep(time.Second * 3)
 	}
 }
@@ -889,6 +894,9 @@ func (t *tssService) ensureRefreshResult() error {
 	}
 
 	for {
+		if !t.waitForConfiguredPeers("refresh") {
+			return nil
+		}
 		res, err := processRefresh(t.cfg.Peers, t.cfg.Threshold, t.dkgResult,
 			refreshSessionName(t.dkgResult.Rid), cggmp.WithTimeout(tssRefreshTimeout))
 		if err == nil {
@@ -960,6 +968,9 @@ func (t *tssService) waitForSufficientSigners() []string {
 	var signers []string
 	t.client.waitUntilDone("waitForSufficientSigners", func() bool {
 		signers = t.pickSigners()
+		if len(signers) == 0 && t.allowLog("waitForSufficientSigners", 30*time.Second) {
+			log.Info("waiting for sufficient connected tss signers before starting signing protocol")
+		}
 		return len(signers) > 0
 	}, time.Second*3)
 	return signers
@@ -980,7 +991,9 @@ func (t *tssService) pickSigners() []string {
 	}
 	connected, err := tss.FetchConnectedPeers(t.client.qclient, 3*time.Second)
 	if err != nil {
-		log.Warn("pickSigners FetchConnectedPeers", "err", err)
+		if t.allowLog("pickSigners:FetchConnectedPeers", 30*time.Second) {
+			log.Warn("pickSigners FetchConnectedPeers failed, retry later", "err", err)
+		}
 		return nil
 	}
 	candidates := make([]string, 0, len(connected))
@@ -2506,7 +2519,9 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 		}
 	}()
 	if !t.dkgCompleted.Load() {
-		log.Error("handleSignNotify", "err", "DKG not completed")
+		if t.allowLog("handleSignNotify:dkg-pending", 30*time.Second) {
+			log.Debug("handleSignNotify waiting for DKG to complete before handling sign notification")
+		}
 		return
 	}
 
@@ -2555,34 +2570,34 @@ func (t *tssService) handleSignNotify(data *types.TopicData) {
 	switch notify.TxType {
 	case transactionTypeRgb20Deposit:
 		if err := t.handleRgb20DepositSign(notify); err != nil {
-			log.Error("handleSignNotify handleRgb20DepositSign", "err", err)
+			t.logSignNotifyErr("handleRgb20DepositSign", notify.TxType, err)
 		}
 		return
 	case transactionTypeRgb20Withdraw:
 		if err := t.handleRgb20WithdrawSign(notify); err != nil {
-			log.Error("handleSignNotify handleRgb20WithdrawSign", "err", err)
+			t.logSignNotifyErr("handleRgb20WithdrawSign", notify.TxType, err)
 			// 确定性拒签回传协调者（否则只表现为组签名超时 ⇒ 协调者每秒重试刷屏）。
 			t.publishSignRejection(notify.Payload, err)
 		}
 		return
 	case transactionTypeTestSign:
 		if err := t.handleTestSignNotify(notify); err != nil {
-			log.Error("handleSignNotify handleTestSignNotify", "err", err)
+			t.logSignNotifyErr("handleTestSignNotify", notify.TxType, err)
 		}
 		return
 	case transactionTypeBtcSweep:
 		if err := t.handleBtcSweepSign(notify); err != nil {
-			log.Error("handleSignNotify handleBtcSweepSign", "err", err)
+			t.logSignNotifyErr("handleBtcSweepSign", notify.TxType, err)
 		}
 		return
 	case transactionTypeRgb20Consolidate:
 		if err := t.handleRgb20ConsolidateSign(notify); err != nil {
-			log.Error("handleSignNotify handleRgb20ConsolidateSign", "err", err)
+			t.logSignNotifyErr("handleRgb20ConsolidateSign", notify.TxType, err)
 		}
 		return
 	case transactionTypeRgbxUnlock:
 		if err := t.handleUnlockSign(notify); err != nil {
-			log.Error("handleSignNotify handleUnlockSign", "err", err)
+			t.logSignNotifyErr("handleUnlockSign", notify.TxType, err)
 		}
 		return
 	case transactionTypeRgbxWithdrawConfirm:
@@ -2668,6 +2683,20 @@ func (t *tssService) handleWithdrawSignNotify(notify *ltypes.TssSignNotify) {
 	}
 	log.Debug("handleSignNotify success", "txType", notify.TxType,
 		"payload", hex.EncodeToString(notify.Payload), "btcHash", tx.TxHash().String())
+}
+
+// logSignNotifyErr logs a sign-notify handler failure: known waiting states (sidecar not
+// connected/synced, fork/guardian wait, DKG pending) are rate-limited Debug, genuine failures
+// remain ERROR.
+func (t *tssService) logSignNotifyErr(handler, txType string, err error) {
+	if isTssTransientWaiting(err) {
+		if t.allowLog("sign-notify-wait:"+handler+":"+txType+":"+tssWaitLogCategory(err), 30*time.Second) {
+			log.Debug("handleSignNotify waiting state, retry later",
+				"handler", handler, "txType", txType, "err", err)
+		}
+		return
+	}
+	log.Error("handleSignNotify", "handler", handler, "type", txType, "err", err)
 }
 
 // handleRgb20DepositSign 签名节点处理 rgb20-deposit 轮次：
@@ -2832,12 +2861,14 @@ func (t *tssService) validateRgb20WithdrawSign(payload *rgb20.WithdrawSignPayloa
 		Psbt:        psbtBytes,
 		Consignment: consignment,
 		// 金额/费率/高度门槛一律取链上 pending（真值），不取 payload 的声称值。
-		ExpectedAmount:             pendingTx.GetAmount(),
-		ExpectedPayout:             expectedPayout,
-		ExpectedRecipientSeal:      invoiceBinding.RecipientSealScript,
-		ExpectedAssetID:            expectedAssetID,
-		ExpectedInvoiceAmount:      invoiceBinding.Amount,
-		MinSyncedHeight:            uint64(pendingTx.GetTxBlockHeight()),
+		ExpectedAmount:        pendingTx.GetAmount(),
+		ExpectedPayout:        expectedPayout,
+		ExpectedRecipientSeal: invoiceBinding.RecipientSealScript,
+		ExpectedAssetID:       expectedAssetID,
+		ExpectedInvoiceAmount: invoiceBinding.Amount,
+		// pendingTx.TxBlockHeight is a chain33 height while sidecar synced_height is BTC
+		// getblockcount; a withdrawal burn has no BTC height reference, so no floor applies.
+		MinSyncedHeight:            0,
 		ExpectedWithdrawCommitment: pendingTx.GetTxHash(),
 		// 费率来自协调者声称值（payload），但已在 checkWithdrawClaims 里核对落在 [1, 治理上限]；
 		// 链上 pending 的 feeRate 恒为 0（RGB20 不接受用户费率），不能再用它做核对。

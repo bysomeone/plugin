@@ -137,6 +137,7 @@ func TestSubmitDeposit_BlocksUntilChainVisibleDepthReached(t *testing.T) {
 	require.True(t, errors.Is(err, errDepositDepthPending), "应返回等深度错误, got %v", err)
 	require.Equal(t, 0, bridge.signCallCount(), "深度不够时不得驱动签名轮次")
 	require.Equal(t, 0, bridge.submitCallCount(), "深度不够时不得提交")
+	require.Empty(t, bridge.spvTxids, "深度不够时不得重复构造 SPV 证明")
 	require.Equal(t, ReceiveStatusSettled, mustReceiveStatus(t, adapter, rec.ReceiveID))
 
 	// 再等一轮仍是同样结果（重试廉价、且不碰签名轮次）
@@ -144,6 +145,7 @@ func TestSubmitDeposit_BlocksUntilChainVisibleDepthReached(t *testing.T) {
 	require.Error(t, adapter.submitDeposit(rec))
 	require.Equal(t, 0, bridge.signCallCount())
 	require.Equal(t, 0, bridge.submitCallCount())
+	require.Empty(t, bridge.spvTxids, "等深度期间每轮轮询都不得构造 SPV 证明")
 
 	// best 长够：一次提交即成，签名轮次只驱动一次。
 	bridge.setDepth(testRequiredBest, testRgbxConfs)
@@ -152,6 +154,50 @@ func TestSubmitDeposit_BlocksUntilChainVisibleDepthReached(t *testing.T) {
 	require.Equal(t, 1, bridge.submitCallCount(), "够深时应恰好提交一次")
 	require.Equal(t, ReceiveStatusMinted, mustReceiveStatus(t, adapter, rec.ReceiveID))
 	require.Equal(t, 0, adapter.depositSigs.Len(), "铸造成功后应清掉落盘产物")
+}
+
+// TestSubmitDeposit_ConsignmentPendingIsRetryNote: the sidecar-settled / transport-not-delivered
+// race is a typed waiting state so the poller does not treat it as a permanent ERROR.
+func TestSubmitDeposit_ConsignmentPendingIsRetryNote(t *testing.T) {
+	bridge := &fakeBridge{}
+	adapter := newDepositTestAdapter(t, bridge, nil)
+	rec := seedSettledReceive(t, adapter, "recv-noconsignment", testDepositTxid, 1000)
+	rec.Consignment = nil
+	require.NoError(t, adapter.receives.Put(rec))
+
+	err := adapter.submitDeposit(rec)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errDepositConsignmentPending), "got %v", err)
+	require.True(t, isDepositRetryNote(err))
+	require.Empty(t, bridge.spvTxids)
+	require.Equal(t, 0, bridge.signCallCount())
+}
+
+// TestSubmitDeposit_LookupFailureIsGateUnavailableRetryNote: a transient height lookup failure
+// is fail-closed (no proof build) and classified as a retry note so the poller does not ERROR spam.
+func TestSubmitDeposit_LookupFailureIsGateUnavailableRetryNote(t *testing.T) {
+	bridge := &fakeBridge{depositHeightErr: errors.New("btc rpc unavailable")}
+	adapter := newDepositTestAdapter(t, bridge, nil)
+	rec := seedSettledReceive(t, adapter, "recv-height-err", testDepositTxid, 1000)
+
+	err := adapter.submitDeposit(rec)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errDepositGateUnavailable), "got %v", err)
+	require.True(t, isDepositRetryNote(err))
+	require.Equal(t, "gate-unavailable", depositRetryNoteCategory(err))
+	require.Empty(t, bridge.spvTxids, "must not build SPV proof when height lookup fails")
+	require.Equal(t, 0, bridge.signCallCount())
+	require.Equal(t, 0, bridge.submitCallCount())
+}
+
+// TestSubmitDeposit_WaitsForSidecarSyncIsRetryNote: sidecar synced_height below the payment
+// height is a typed waiting state, not a failure.
+func TestSubmitDeposit_SidecarSyncPendingIsRetryNote(t *testing.T) {
+	err := fmt.Errorf("%w: sidecar synced height too low: 10 < 20", errSidecarSyncPending)
+	require.True(t, IsWaitingForSidecarSync(err))
+	require.True(t, isDepositRetryNote(err))
+	require.True(t, isDepositRetryNote(errors.New("sidecar synced height too low: 10 < 20")),
+		"wire message fallback must still classify as waiting")
 }
 
 // TestSubmitDeposit_GateUsesOnChainMinConfs ②：门控里的 N 取自链上（桥接查询），不是中继本地常量。

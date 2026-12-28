@@ -243,13 +243,13 @@ func (n *neutrinoClient) ensureCrossChainAssetPrecisionsWith(ctx context.Context
 			}
 			hash, submitErr := submit(rtypes.RgbxX, rtypes.NameCrossChainMetaAction, meta)
 			if submitErr != nil {
-				if IsWaitingForMainChainForkActivation(submitErr) {
-					// Normal wait before fork activation (gate already logs rate-limited): do not
-					// treat it as a backfill failure or advance the stall timer.
+				if isWaitingForChainGate(submitErr) {
+					// Normal wait before fork activation or guardian membership (gate already logs
+					// rate-limited): do not treat it as a backfill failure or advance the stall timer.
 					forkWait = true
 					waitedForFork = true
-					log.Debug("cross chain asset meta backfill waiting for main-chain fork activation",
-						"symbol", symbol)
+					log.Debug("cross chain asset meta backfill waiting for main-chain fork activation or guardian membership",
+						"symbol", symbol, "err", submitErr)
 					continue
 				}
 				waiting = append(waiting, fmt.Sprintf("%s (submit the asset meta backfill failed: %v)",

@@ -131,6 +131,7 @@ type abandonProcessor struct {
 	nextIndex  int64
 	processed  map[string]struct{}
 	retrying   [][]byte
+	logs       waitLogLimiter
 }
 
 // addRetry 登记一笔需要重试解锁的 burn（去重）。
@@ -173,8 +174,10 @@ func (p *abandonProcessor) pollOnce(endHeight int64) {
 		}
 		list, err := p.query(p.nextHeight, p.nextIndex, windowEnd)
 		if err != nil {
-			log.Warn("abandonProcessor list proposals failed", "startHeight", p.nextHeight,
-				"startIndex", p.nextIndex, "endHeight", windowEnd, "err", err)
+			if p.logs.allow("query-failed", 30*time.Second) {
+				log.Warn("abandonProcessor list proposals failed, retry next round",
+					"startHeight", p.nextHeight, "startIndex", p.nextIndex, "endHeight", windowEnd, "err", err)
+			}
 			return
 		}
 		items := list.GetItems()
@@ -313,6 +316,13 @@ func (n *neutrinoClient) abandonWorker() {
 		case <-n.ctx.Done():
 			return
 		case <-ticker.C:
+			if err := n.requireMainChainForkActiveForExec(rtypes.RgbxX); err != nil {
+				if n.allowLog("abandonWorker:fork-wait", 30*time.Second) {
+					log.Debug("abandonWorker waiting for main-chain rgbx executor fork activation",
+						"err", err)
+				}
+				continue
+			}
 			if len(n.cfg.AbandonOperators) > 0 {
 				endHeight := n.getMainChainHeight()
 				if endHeight > 0 {
@@ -339,7 +349,13 @@ func (n *neutrinoClient) listAbandonRequests(startHeight, startIndex, endHeight 
 		EndHeight:   endHeight,
 		Count:       abandonQueryCount,
 	}
-	reply, err := n.mainChainGrpc.QueryChain(n.ctx, &types.ChainExecutor{
+	parent := n.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, mainChainQueryTimeout)
+	defer cancel()
+	reply, err := n.mainChainGrpc.QueryChain(ctx, &types.ChainExecutor{
 		Driver:   rtypes.RgbxX,
 		FuncName: "ListAbandonRequests",
 		Param:    types.Encode(req),
@@ -485,8 +501,10 @@ func (n *neutrinoClient) retryAbandonedWithdraw(burnTxHash []byte) bool {
 
 	terminal, err := n.getWithdrawFinalState(burnTxHash)
 	if err != nil {
-		log.Warn("abandon: read final state failed, retry later",
-			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		if n.allowLog("abandon:final-state:"+hex.EncodeToString(burnTxHash), 30*time.Second) {
+			log.Warn("abandon: read final state failed, retry later",
+				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		}
 		return true
 	}
 	switch terminal {
@@ -505,8 +523,10 @@ func (n *neutrinoClient) retryAbandonedWithdraw(burnTxHash []byte) bool {
 		// Release the sidecar seal reservation for the unsigned build before finishing. Keep
 		// retrying this burn until the release succeeds (records stay on failure, next cycle retries).
 		if err := n.releaseRgb20WithdrawBuild(burnTxHash); err != nil {
-			log.Error("abandon: release rgb20 sidecar build failed, will retry",
-				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			if n.allowLog("abandon:release:"+hex.EncodeToString(burnTxHash), 30*time.Second) {
+				log.Error("abandon: release rgb20 sidecar build failed, will retry",
+					"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			}
 			return true
 		}
 		log.Info("abandon: withdraw already released on chain", "burnTxHash", hex.EncodeToString(burnTxHash))
@@ -515,8 +535,10 @@ func (n *neutrinoClient) retryAbandonedWithdraw(burnTxHash []byte) bool {
 
 	pending, err := n.getRgbxPendingTxByHash(burnTxHash)
 	if err != nil {
-		log.Warn("abandon: read pending failed, retry later",
-			"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		if n.allowLog("abandon:pending:"+hex.EncodeToString(burnTxHash), 30*time.Second) {
+			log.Warn("abandon: read pending failed, retry later",
+				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		}
 		return true
 	}
 	if pending.GetConfirmed() {
@@ -532,12 +554,14 @@ func (n *neutrinoClient) retryAbandonedWithdraw(burnTxHash []byte) bool {
 	}
 
 	if err := n.tryUnlockWithdraw(pending); err != nil {
-		if IsWaitingForMainChainForkActivation(err) {
-			log.Debug("abandon: waiting for main-chain fork activation before retrying unlock",
-				"burnTxHash", hex.EncodeToString(burnTxHash))
-		} else {
-			log.Error("abandon: unlock failed, will retry",
+		if isWaitingForChainGate(err) {
+			log.Debug("abandon: waiting for main-chain fork activation or guardian membership before retrying unlock",
 				"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+		} else {
+			if n.allowLog("abandon:unlock:"+hex.EncodeToString(burnTxHash), 30*time.Second) {
+				log.Error("abandon: unlock failed, will retry",
+					"burnTxHash", hex.EncodeToString(burnTxHash), "err", err)
+			}
 		}
 		return true
 	}

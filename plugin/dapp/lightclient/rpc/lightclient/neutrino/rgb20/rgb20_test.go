@@ -122,6 +122,8 @@ type fakeBridge struct {
 	submitErr      error
 	// depthSet 是否用 setDepth 显式设置过深度门控输入（未设置时给"总是够深"的测试默认值）。
 	depthSet bool
+	// depositHeightErr 非空则 BtcDepositTxHeight 返回该错误（驱动轻量高度查询失败路径）。
+	depositHeightErr error
 	// signFn 可按次改写签名结果（默认返回 sig 或固定值）。
 	signFn func(*DepositSignPayload) ([]byte, error)
 	// broadcastErr 非空则提现广播失败（驱动"广播失败 → 重试"的事故路径）。
@@ -316,6 +318,23 @@ const (
 )
 
 func (f *fakeBridge) GetMainChainHeight() int64 { return 100 }
+
+// BtcDepositTxHeight returns the cheap block height used by the pre-proof depth gate.
+func (f *fakeBridge) BtcDepositTxHeight(txid string) (uint64, error) {
+	if txid == "" {
+		return 0, fmt.Errorf("empty txid")
+	}
+	f.mu.Lock()
+	err := f.depositHeightErr
+	f.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	if f.spvProof != nil && f.spvProof.BlockHeight > 0 {
+		return f.spvProof.BlockHeight, nil
+	}
+	return testProofHeight, nil
+}
 
 func (f *fakeBridge) BuildSpvProof(txid string) (*SpvProof, error) {
 	// 与真实实现一致（neutrino/rgb20deposit.go:31）：空 txid 直接失败。首次归因若拿着

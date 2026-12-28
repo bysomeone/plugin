@@ -117,6 +117,12 @@ type neutrinoClient struct {
 	// mainChainForkGate gates chain-submitting cross-chain actions on the main-chain
 	// rgbx/lightclient executor fork activation heights (see main_chain_fork_gate.go).
 	mainChainForkGate *mainChainForkGate
+	// waitLogs rate-limits logs emitted by background retry/wait loops (see rate_limit.go).
+	waitLogs waitLogLimiter
+	// guardianGate caches the guardian node-group membership pre-check (see guardian_gate.go).
+	guardianGateMu        sync.Mutex
+	guardianGateCheckedAt time.Time
+	guardianGateErr       error
 }
 
 // Init init client context
@@ -674,11 +680,14 @@ func (n *neutrinoClient) handleBlockSync() {
 			_, blkTip, err1 := n.neutrinoCS.BlockHeaders.ChainTip()
 			_, filTip, err2 := n.neutrinoCS.RegFilterHeaders.ChainTip()
 			if err1 != nil || err2 != nil {
-				log.Warn("read header tip failed", "blkErr", err1, "filErr", err2)
-				return
+				// A transient read failure must not stop best-block sync permanently.
+				if n.allowLog("handleBlockSync:read-tip", 30*time.Second) {
+					log.Warn("read header tip failed, retry next tick", "blkErr", err1, "filErr", err2)
+				}
+				continue
 			}
 			log.Info("checkTip", "blockTip", blkTip, "filterTip", filTip, "isCurrent", n.neutrinoCS.IsCurrent())
-			if blkTip > filTip+1 {
+			if blkTip > filTip+1 && n.allowLog("handleBlockSync:cfheaders-lag", 10*time.Minute) {
 				// 已经有 block header 但 cfheader 跟不上，且不是仅差 1 的同步窗口
 				log.Error("cfheaders lagging block headers; check btcd --peerblockfilters",
 					"blockTip", blkTip, "filterTip", filTip)
@@ -690,7 +699,9 @@ func (n *neutrinoClient) handleBlockSync() {
 func (n *neutrinoClient) syncBestBlock() {
 	blk, err := n.neutrinoCS.BestBlock()
 	if err != nil {
-		log.Error("syncBestBlock", "err", err)
+		if n.allowLog("syncBestBlock", 30*time.Second) {
+			log.Warn("syncBestBlock failed, retry next tick", "err", err)
+		}
 		return
 	}
 	// log.Debug("syncBestBlock", "height", blk.Height, "hash", blk.Hash.String())

@@ -341,7 +341,7 @@ func classifyBtcHeaderSubmitErr(err error) btcHeaderSubmitResult {
 		return btcHeaderSubmitAccepted
 	}
 	// Waiting for fork activation is a normal wait, never a rejection or a permanent halt.
-	if IsWaitingForMainChainForkActivation(err) {
+	if IsWaitingForMainChainForkActivation(err) || IsWaitingForGuardianNodeGroup(err) {
 		return btcHeaderSubmitTransient
 	}
 	msg := err.Error()
