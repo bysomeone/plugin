@@ -1888,14 +1888,11 @@ func Test_waitForRecordedSignersForGeneration_offlineReturnsError(t *testing.T) 
 // wait returns a clear timeout error instead of looping forever when no connected signer
 // combination satisfies every involved generation.
 func Test_waitForSufficientSignersForMaterials_boundedWait(t *testing.T) {
-	oldTimeout := psbtSignerWaitTimeout
-	psbtSignerWaitTimeout = 50 * time.Millisecond
-	defer func() { psbtSignerWaitTimeout = oldTimeout }()
-
 	fetchCalls := 0
 	svc := &tssService{
-		client: &neutrinoClient{ctx: context.Background()},
-		cfg:    tssConfig{Threshold: 3},
+		client:            &neutrinoClient{ctx: context.Background()},
+		cfg:               tssConfig{Threshold: 3},
+		signerWaitTimeout: 50 * time.Millisecond,
 		materialsByGen: map[uint64]*generationKeyMaterial{
 			2: {
 				Generation: 2,
@@ -1925,6 +1922,120 @@ func Test_waitForSufficientSignersForMaterials_boundedWait(t *testing.T) {
 	got, err = svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{mat})
 	require.NoError(t, err)
 	require.Len(t, got, 3)
+}
+
+// Test_waitForSufficientSignersForMaterials_pollRecovery proves the poll loop retries until
+// the connected signer set satisfies every involved generation instead of failing on the first
+// incomplete fetch.
+func Test_waitForSufficientSignersForMaterials_pollRecovery(t *testing.T) {
+	fetchCalls := 0
+	svc := &tssService{
+		client:            &neutrinoClient{ctx: context.Background()},
+		cfg:               tssConfig{Threshold: 3},
+		signerWaitTimeout: 3 * time.Second,
+		materialsByGen: map[uint64]*generationKeyMaterial{
+			2: {
+				Generation: 2,
+				DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+					"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+				})},
+				Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+			},
+		},
+		fetchPeersFn: func(time.Duration) ([]*types.Peer, error) {
+			fetchCalls++
+			if fetchCalls < 3 {
+				return []*types.Peer{{Name: "peer-a"}, {Name: "peer-b"}}, nil
+			}
+			return []*types.Peer{{Name: "peer-a"}, {Name: "peer-b"}, {Name: "peer-c"}, {Name: "peer-d"}}, nil
+		},
+	}
+	got, err := svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{svc.materialsByGen[2]})
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.GreaterOrEqual(t, fetchCalls, 3, "must poll until a valid combination is connected")
+}
+
+// Test_waitForSufficientSignersForMaterials_respectsDeadline proves the wait deadline (both
+// the configured bound and an earlier ctx deadline) bounds every peer fetch too, so an
+// in-flight fetch cannot push the timeout/ctx error out by seconds.
+func Test_waitForSufficientSignersForMaterials_respectsDeadline(t *testing.T) {
+	newSvc := func(ctx context.Context, wait time.Duration, timeouts *[]time.Duration) *tssService {
+		return &tssService{
+			client:            &neutrinoClient{ctx: ctx},
+			cfg:               tssConfig{Threshold: 3},
+			signerWaitTimeout: wait,
+			materialsByGen: map[uint64]*generationKeyMaterial{
+				2: {
+					Generation: 2,
+					DKG: &cggmp.DKGResult{Bks: bksFromRanks(map[string]uint32{
+						"peer-a": 0, "peer-b": 1, "peer-c": 1, "peer-d": 1,
+					})},
+					Refresh: &cggmp.RefreshResult{Share: []byte{0x01}},
+				},
+			},
+			fetchPeersFn: func(timeout time.Duration) ([]*types.Peer, error) {
+				if timeouts != nil {
+					*timeouts = append(*timeouts, timeout)
+				}
+				time.Sleep(timeout)
+				return []*types.Peer{{Name: "peer-a"}, {Name: "peer-b"}}, nil
+			},
+		}
+	}
+
+	t.Run("configured wait bound", func(t *testing.T) {
+		var timeouts []time.Duration
+		svc := newSvc(context.Background(), 120*time.Millisecond, &timeouts)
+		start := time.Now()
+		got, err := svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{svc.materialsByGen[2]})
+		elapsed := time.Since(start)
+		require.ErrorContains(t, err, "timed out")
+		require.Nil(t, got)
+		require.Less(t, elapsed, 700*time.Millisecond, "timeout must fire near the wait bound")
+		require.NotEmpty(t, timeouts)
+		require.LessOrEqual(t, timeouts[0], 120*time.Millisecond,
+			"peer fetch must receive at most the remaining wait budget")
+	})
+
+	t.Run("earlier ctx deadline", func(t *testing.T) {
+		var timeouts []time.Duration
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		svc := newSvc(ctx, 5*time.Second, &timeouts)
+		start := time.Now()
+		got, err := svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{svc.materialsByGen[2]})
+		elapsed := time.Since(start)
+		require.ErrorContains(t, err, "context deadline exceeded")
+		require.Nil(t, got)
+		require.Less(t, elapsed, 700*time.Millisecond, "ctx deadline must fire near the ctx deadline")
+		require.NotEmpty(t, timeouts)
+		require.LessOrEqual(t, timeouts[0], 80*time.Millisecond,
+			"peer fetch must receive at most the remaining ctx deadline")
+	})
+
+	t.Run("ctx cancellation while polling", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		svc := newSvc(ctx, 10*time.Second, nil)
+		svc.fetchPeersFn = func(time.Duration) ([]*types.Peer, error) {
+			return []*types.Peer{{Name: "peer-a"}, {Name: "peer-b"}}, nil
+		}
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+		start := time.Now()
+		got, err := svc.waitForSufficientSignersForMaterials([]*generationKeyMaterial{svc.materialsByGen[2]})
+		require.ErrorContains(t, err, "context canceled")
+		require.Nil(t, got)
+		require.Less(t, time.Since(start), 700*time.Millisecond, "cancellation must return promptly")
+	})
+}
+
+// Test_psbtSignerWaitTimeout_default pins the production signer wait bound to 10s.
+func Test_psbtSignerWaitTimeout_default(t *testing.T) {
+	require.Equal(t, 10*time.Second, (&tssService{}).psbtSignerWaitTimeout())
+	require.Equal(t, 50*time.Millisecond, (&tssService{signerWaitTimeout: 50 * time.Millisecond}).psbtSignerWaitTimeout())
 }
 
 // Test_waitForSufficientSignersForMaterials_legacyBranch checks the single-generation

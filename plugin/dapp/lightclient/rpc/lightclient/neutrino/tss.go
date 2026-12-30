@@ -209,6 +209,8 @@ type tssService struct {
 	cfg    tssConfig
 	// fetchPeersFn overrides tss.FetchConnectedPeers in tests (nil uses the real P2P query).
 	fetchPeersFn func(timeout time.Duration) ([]*types.Peer, error)
+	// signerWaitTimeout overrides defaultPsbtSignerWaitTimeout when > 0 (tests only).
+	signerWaitTimeout time.Duration
 
 	// TSS related
 	//
@@ -1822,12 +1824,22 @@ func appendGenerationMaterial(mats []*generationKeyMaterial, mat *generationKeyM
 	return out
 }
 
-// psbtSignerWaitTimeout bounds how long waitForSufficientSignersForMaterials polls for a
-// connected signer combination that satisfies every involved generation's Birkhoff table.
-var psbtSignerWaitTimeout = 10 * time.Second
+// defaultPsbtSignerWaitTimeout bounds how long waitForSufficientSignersForMaterials polls for a
+// connected signer combination that satisfies every involved generation's Birkhoff table when
+// no per-service override is set.
+const defaultPsbtSignerWaitTimeout = 10 * time.Second
 
 // psbtSignerPollInterval is the polling interval while waiting for sufficient signers.
 const psbtSignerPollInterval = 500 * time.Millisecond
+
+// psbtSignerWaitTimeout returns the signer-wait bound for this service. Tests can override
+// tssService.signerWaitTimeout instead of mutating package-level state.
+func (t *tssService) psbtSignerWaitTimeout() time.Duration {
+	if t != nil && t.signerWaitTimeout > 0 {
+		return t.signerWaitTimeout
+	}
+	return defaultPsbtSignerWaitTimeout
+}
 
 // waitForSufficientSignersForMaterials selects signers valid for every generation touched by
 // the round. On a keyring-backed service all involved generations must share enough connected
@@ -1881,8 +1893,48 @@ func (t *tssService) waitForSufficientSignersForMaterials(mats []*generationKeyM
 		return nil, fmt.Errorf("no signer combination satisfies all Birkhoff tables for generations %v",
 			gens)
 	}
+	waitTimeout := t.psbtSignerWaitTimeout()
+	parentCtx := context.Background()
+	if t.client != nil && t.client.ctx != nil {
+		parentCtx = t.client.ctx
+	}
+	// waitCtx carries both the configured wait bound and any earlier parent ctx deadline or
+	// cancellation, so every wait point below is bounded by a single deadline.
+	waitCtx, cancel := context.WithTimeout(parentCtx, waitTimeout)
+	defer cancel()
+	deadline, _ := waitCtx.Deadline()
+	ctxErr := func() error {
+		return fmt.Errorf("wait for signers for generations %v: %w", gens, parentCtx.Err())
+	}
+	timeoutErr := func() error {
+		return fmt.Errorf("timed out after %s waiting for a connected signer combination satisfying generations %v",
+			waitTimeout, gens)
+	}
+	// waitDoneErr waits for waitCtx.Done() to actually close (deadline timers fire
+	// asynchronously) and classifies the cause: parent ctx cancellation/deadline wins.
+	waitDoneErr := func() error {
+		<-waitCtx.Done()
+		if err := parentCtx.Err(); err != nil {
+			return ctxErr()
+		}
+		return timeoutErr()
+	}
+	const maxFetchTimeout = 3 * time.Second
 	pick := func() []string {
-		connected, err := t.fetchConnectedPeers(3 * time.Second)
+		if waitCtx.Err() != nil {
+			return nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil
+		}
+		// Never let a peer fetch run past the wait deadline: an in-flight fetch that ignored
+		// the wait bound would delay the timeout/ctx error by its full timeout.
+		fetchTimeout := maxFetchTimeout
+		if remaining < fetchTimeout {
+			fetchTimeout = remaining
+		}
+		connected, err := t.fetchConnectedPeers(fetchTimeout)
 		if err != nil {
 			return nil
 		}
@@ -1896,21 +1948,28 @@ func (t *tssService) waitForSufficientSignersForMaterials(mats []*generationKeyM
 	if len(signers) > 0 {
 		return signers, nil
 	}
-	timeout := time.NewTimer(psbtSignerWaitTimeout)
-	defer timeout.Stop()
+	if parentCtx.Err() != nil {
+		return nil, ctxErr()
+	}
+	if !time.Now().Before(deadline) {
+		return nil, waitDoneErr()
+	}
 	ticker := time.NewTicker(psbtSignerPollInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-t.client.ctx.Done():
-			return nil, fmt.Errorf("wait for signers for generations %v: %w", gens, t.client.ctx.Err())
-		case <-timeout.C:
-			return nil, fmt.Errorf("timed out after %s waiting for a connected signer combination satisfying generations %v",
-				psbtSignerWaitTimeout, gens)
+		case <-waitCtx.Done():
+			return nil, waitDoneErr()
 		case <-ticker.C:
 			signers = pick()
 			if len(signers) > 0 {
 				return signers, nil
+			}
+			if parentCtx.Err() != nil {
+				return nil, ctxErr()
+			}
+			if !time.Now().Before(deadline) {
+				return nil, waitDoneErr()
 			}
 		}
 	}

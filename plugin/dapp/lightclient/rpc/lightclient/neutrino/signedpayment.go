@@ -138,8 +138,9 @@ func (w *walletSignedPaymentKV) PutSignedPayout(burnTxHash, btcTxid, consignment
 		if existing == nil {
 			return bucket.Put(key, encodedSigners)
 		}
-		// Upgrade a legacy value (empty or the burn-level "signed" marker) to the encoded
-		// signer set; any other existing record is kept as-is (idempotent).
+		// Upgrade a legacy value (empty or the burn-level "signed" marker, only ever written
+		// by internal pre-release builds) to the encoded signer set; any other existing
+		// record is kept as-is (idempotent).
 		if len(signers) > 0 && (len(existing) == 0 || string(existing) == signedPaymentMarker) {
 			return bucket.Put(key, encodedSigners)
 		}
@@ -170,8 +171,9 @@ func (w *walletSignedPaymentKV) SignedPayouts(burnTxHash []byte) ([]signedPayout
 				BtcTxid:         append([]byte(nil), k[2+rtypes.OperationIDLen:2+rtypes.OperationIDLen+rtypes.OperationIDLen]...),
 				ConsignmentHash: append([]byte(nil), k[signedPayoutKeyLen-rtypes.ConsignmentHashLen:]...),
 			}
-			// Legacy records (and burn-level markers) carry "signed" or an empty value and have
-			// no recorded signer set.
+			// Legacy records (and burn-level markers, only from internal pre-release builds)
+			// carry "signed" or an empty value and have no recorded signer set; the confirm
+			// round fails closed on them until a later payout write upgrades the key.
 			if len(v) > 0 && string(v) != signedPaymentMarker {
 				if err := json.Unmarshal(v, &rec.Signers); err != nil {
 					return fmt.Errorf("signed payout: decode signers for key %x: %w", k, err)
@@ -335,9 +337,10 @@ func (n *neutrinoClient) hasSignedPayout(burnTxHash, btcTxid, consignmentHash []
 }
 
 // signedPayoutSigners returns the exact-triple signed payout record's signer set and whether
-// the record exists. A stored record without signers (legacy "signed" value) still counts as
-// found (found=true, signers empty); if an in-memory fallback record exists with signers, those
-// are returned instead. Read errors are propagated (callers fail closed).
+// the record exists. Precedence: a persisted record with a non-empty signer set always wins;
+// only when the stored record carries no signers (legacy pre-release "signed"/empty value,
+// found=true, signers empty) does the in-memory fallback (if it has signers) supply them.
+// Read errors are propagated (callers fail closed).
 func (n *neutrinoClient) signedPayoutSigners(burnTxHash, btcTxid, consignmentHash []byte) ([]string, bool, error) {
 	if err := validateSignedPayoutMaterial(burnTxHash, btcTxid, consignmentHash); err != nil {
 		return nil, false, err

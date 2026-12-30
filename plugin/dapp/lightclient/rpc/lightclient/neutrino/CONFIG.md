@@ -768,6 +768,19 @@ P2WSH 充值地址上线后，用户的充值**不再进主池**（钱停在各�
 - 跨版本升级必须整组一起做：旧版通知不带 `sessionNonce`，新版节点会拒绝该签名轮次
   （`sign notification carries no session nonce`）。
 
+#### 4.3.4 RGB20 提现确认轮的签名者集合（无配置项）
+
+- 确认轮（`WithdrawConfirm` 的 `thresholdSig`）**复用付款轮落盘的那组签名者**：协调者从 signed
+  payout record 三元组记录（burn、btcTxid、consignmentHash）读出签名者集合，要求这组节点**当前全部
+  在线**；缺一个即失败并在错误中列出缺失节点（`missing signers: ...`），**不会**用其他在线节点替补
+  （其他节点没有该笔的付款记录，按设计拒绝确认轮）。
+- 该失败由外层轮询重试驱动（冷却后下一周期再试），**不是 TSS 故障**：等原签名节点重新上线即恢复。
+  排障时先确认缺失节点是否离线/未同步，不要重启或改动 TSS 材料。
+- 持久化记录里带非空 signer 集合时优先于进程内兜底记录。旧格式 payout key 的值是 `"signed"` 或空
+  值，只可能来自内部 pre-release 构建；确认轮因缺少 signer 集合而 fail-closed（`missing signer
+  set`），下次该 payout 的付款签名落盘时会幂等升级为带 signers 的 JSON。上线前无历史数据，
+  无需迁移。
+
 ### 4.4 `[rpc.sub.light.neutrino.rgb20]`
 
 RGB20（跨链 USDT）桥的侧车/合约配置（`sidecarAddr` / `sidecarAuthToken` / `contracts` /
@@ -1118,6 +1131,11 @@ automatically.
   mirror, not the authoritative ledger; an operator's statistics backend reads it with
   `GET /bridge/events/query?cursor=N&limit=M`. The gateway can be started with a separate
   read-only `--events-token` so the audit backend never holds the bridge's write secret.
+- **BTC-only nodes** (no `rgb20.sidecarAddr`, so the RGB20 adapter is not constructed): native BTC
+  withdrawal audit events (`withdraw.locked`, `withdraw.broadcast`) are recorded through the
+  RGB20 adapter's event recorder and are therefore **not emitted**, and RGB20 withdraw-build
+  reconcile does not run. Enable the RGB20 sidecar/adapter when those audit events or reconcile
+  are needed.
 
 #### 4.4.9 Node-local safety switches (`safety`)
 
