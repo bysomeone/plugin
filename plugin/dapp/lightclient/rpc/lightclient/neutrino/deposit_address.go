@@ -600,6 +600,10 @@ func deriveDepositEntry(userID string, kind uint32, pub []byte, generation uint6
 //
 // 与链上 checkDeposit 同一口径：拒绝 UTXO 形态（<btc txid>:<idx>，旧 fromUtxo 承诺路径的遗留），
 // 并要求 address.CheckAddress 通过 —— 链上会用这个串去派生脚本，串写错了钱就落到没人认领的脚本里。
+//
+// eth 格式地址（0x...）必须是小写形式：派生按原始字节区分大小写，而链上登记按 tx.From()
+// （eth 签名下固定小写）建键，充值请求验签也要求等于小写派生地址。混合大小写（EIP-55）会被
+// 派成另一条脚本，链上永远对不上，所以在这里直接拒绝，而不是发出一个无法认领的地址。
 func validateDepositUserID(userID string) error {
 	if userID == "" {
 		return fmt.Errorf("empty deposit user id")
@@ -609,6 +613,9 @@ func validateDepositUserID(userID string) error {
 	}
 	if address.CheckAddress(userID, -1) != nil {
 		return fmt.Errorf("invalid chain33 address: %s", userID)
+	}
+	if address.IsEthAddress(userID) && userID != address.FormatEthAddress(userID) {
+		return fmt.Errorf("eth-format deposit user id must be lowercase: %s", userID)
 	}
 	return nil
 }
