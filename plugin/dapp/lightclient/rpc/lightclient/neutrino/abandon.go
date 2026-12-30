@@ -58,14 +58,14 @@ func settlementAllowed(state []byte) bool {
 	return !isAbandoningState(state) && !bytes.Equal(state, withdrawStatusReleased)
 }
 
-// isAbandonOperator 提案人是否在本地白名单内。地址区分大小写，按原样逐字比对。
+// isAbandonOperator 提案人是否在本地白名单内。eth 格式地址按链上规范小写比较（btc/base58 原样逐字比对）。
 func isAbandonOperator(operators []string, proposer string) bool {
-	proposer = strings.TrimSpace(proposer)
+	proposer = rtypes.CanonicalAddress(strings.TrimSpace(proposer))
 	if proposer == "" {
 		return false
 	}
 	for _, op := range operators {
-		if strings.TrimSpace(op) == proposer {
+		if rtypes.CanonicalAddress(strings.TrimSpace(op)) == proposer {
 			return true
 		}
 	}
@@ -107,7 +107,7 @@ func evaluateAbandonProposal(item *rtypes.AbandonWithdrawItem, pending *rtypes.P
 	if item.GetOwner() == "" {
 		return fmt.Errorf("proposal owner is empty")
 	}
-	if item.GetOwner() != pending.GetFromAddress() {
+	if rtypes.CanonicalAddress(item.GetOwner()) != rtypes.CanonicalAddress(pending.GetFromAddress()) {
 		return fmt.Errorf("owner mismatch: proposal=%q ledger=%q", item.GetOwner(), pending.GetFromAddress())
 	}
 	if signedPayment {

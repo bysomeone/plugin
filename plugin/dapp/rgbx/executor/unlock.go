@@ -72,7 +72,9 @@ func (r *rgbx) Exec_Unlock(unlock *rtypes.UnlockAsset, tx *types.Transaction, _ 
 			"kind", rec.GetKind(), "recSymbol", rec.GetSymbol())
 		return nil, ErrOperationMismatch
 	}
-	if rec.GetOwner() != unlock.GetOwner() {
+	// Compare canonically: an eth-format owner accepts either spelling of the same account
+	// (btc/base58 stays exact); the refund recipient always comes from the ledger record.
+	if rtypes.CanonicalAddress(rec.GetOwner()) != rtypes.CanonicalAddress(unlock.GetOwner()) {
 		elog.Error("Exec_Unlock owner mismatch", "txHash", txHash, "symbol", symbol,
 			"burnTxHash", hex.EncodeToString(burnTxHash), "opID", hex.EncodeToString(opID),
 			"recordOwner", rec.GetOwner(), "payloadOwner", unlock.GetOwner())

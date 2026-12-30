@@ -75,6 +75,25 @@ func TestEthFormatAddress_DepositTransferWithdraw(t *testing.T) {
 	require.NoError(t, err)
 	applyStateKV(t, state, regReceipt.KV)
 
+	// Query normalization: an EIP-55 / upper-case spelling of the same eth address resolves
+	// the canonical (lowercase) registration through both deposit-address queries.
+	regAddrMixed := "0x" + strings.ToUpper(ethAddr[2:])
+	byAddr, err := r.(*rgbx).Query_GetDepositAddress(&types.ReqString{Data: regAddrMixed})
+	require.NoError(t, err)
+	require.Equal(t, ethAddr, byAddr.GetUserID())
+	require.NotEmpty(t, byAddr.GetAddress())
+	byGen, err := r.(*rgbx).Query_GetDepositAddressByGeneration(
+		&rtypes.ReqDepositAddressGeneration{UserID: regAddrMixed, Generation: byAddr.GetGeneration()})
+	require.NoError(t, err)
+	require.Equal(t, byAddr.GetAddress(), byGen.GetAddress())
+	// The same key canonicalization applies to the deposit dedup key and pending-by-from key.
+	require.Equal(t, formatDepositScriptKey(ethAddr), formatDepositScriptKey(regAddrMixed))
+	require.Equal(t, formatDepositUsedTxIDKey([]byte("tx"), ethAddr, 1),
+		formatDepositUsedTxIDKey([]byte("tx"), regAddrMixed, 1))
+	require.Equal(t, formatPendingTxFromKey(ethAddr), formatPendingTxFromKey(regAddrMixed))
+	// checkRegisterDepositScript accepts either spelling and normalizes to the same key.
+	require.NoError(t, r.(*rgbx).checkRegisterDepositScript("tx-reg-mixed", regAddrMixed))
+
 	// Deposit: the BTC tx proof pays the P2WSH script derived from the eth userID.
 	deposit := &rtypes.DepositAsset{
 		Amount:         1000,
@@ -210,13 +229,14 @@ func TestEthFormatAddress_InvalidAndCaseMismatchRejected(t *testing.T) {
 	}
 	require.ErrorIs(t, r.(*rgbx).checkDeposit("tx-bad-eth", bad), ErrInvalidDepositAddress)
 
-	// Mixed-case spelling of the same account is a distinct derivation label and has no
-	// registration key, so the claim fails closed instead of minting to a mismatched script.
+	// Mixed-case spelling of the same account is not the canonical derivation label (derivation
+	// is case-sensitive), so the claim fails closed before any lookup instead of minting to a
+	// mismatched script.
 	mixed := &rtypes.DepositAsset{
 		Amount:         10,
 		DepositAddress: "0x" + strings.ToUpper(ethAddr[2:]),
 		AssetSymbol:    "btc",
 		TxProof:        validDeposit.GetTxProof(),
 	}
-	require.ErrorIs(t, r.(*rgbx).checkDeposit("tx-mixed-eth", mixed), ErrDepositScriptNotRegistered)
+	require.ErrorIs(t, r.(*rgbx).checkDeposit("tx-mixed-eth", mixed), ErrInvalidDepositAddress)
 }

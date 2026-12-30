@@ -161,9 +161,29 @@ func Test_isAbandonOperator(t *testing.T) {
 	ops := []string{" 1OperatorAddress ", ""}
 	require.True(t, isAbandonOperator(ops, "1OperatorAddress"))
 	require.True(t, isAbandonOperator(ops, " 1OperatorAddress "))
-	require.False(t, isAbandonOperator(ops, "1operatoraddress"), "addresses are case-sensitive")
+	require.False(t, isAbandonOperator(ops, "1operatoraddress"), "non-eth addresses are case-sensitive")
 	require.False(t, isAbandonOperator(ops, ""))
 	require.False(t, isAbandonOperator(nil, "1OperatorAddress"))
+
+	// eth-format addresses compare in canonical lowercase form.
+	const (
+		ethLower = "0x52908400098527886e0f7030069857d2e4169ee7"
+		ethMixed = "0x52908400098527886E0F7030069857D2E4169EE7"
+	)
+	require.True(t, isAbandonOperator([]string{ethMixed}, ethLower))
+}
+
+func Test_evaluateAbandonProposal_EthOwnerSpelling(t *testing.T) {
+	const (
+		ethLower = "0x52908400098527886e0f7030069857d2e4169ee7"
+		ethMixed = "0x52908400098527886E0F7030069857D2E4169EE7"
+	)
+	item := testAbandonItem()
+	pending := testWithdrawPending()
+	withdraw := testWithdrawPayload()
+	item.Owner = ethMixed
+	pending.FromAddress = ethLower
+	require.NoError(t, evaluateAbandonProposal(item, pending, withdraw, "", []string{item.Proposer}, false))
 }
 
 // Test_abandonProcessor_pollDedupAndAdvance 轮询按游标推进、重复的提案 txHash 只处理一次，

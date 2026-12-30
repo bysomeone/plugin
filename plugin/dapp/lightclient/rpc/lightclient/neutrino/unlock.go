@@ -702,7 +702,7 @@ func verifyUnlockClaim(claim *unlockSignPayload, pending *rtypes.PendingTx, with
 		return fmt.Errorf("unlock sign refused: amount mismatch: claimed=%d withdraw=%d pending=%d",
 			claim.Amount, withdraw.GetAmount(), pending.GetAmount())
 	}
-	if claim.Owner != pending.GetFromAddress() {
+	if rtypes.CanonicalAddress(claim.Owner) != rtypes.CanonicalAddress(pending.GetFromAddress()) {
 		return fmt.Errorf("unlock sign refused: owner mismatch: claimed=%q onchain=%q",
 			claim.Owner, pending.GetFromAddress())
 	}

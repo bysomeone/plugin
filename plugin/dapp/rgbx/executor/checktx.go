@@ -1061,6 +1061,14 @@ func (r *rgbx) checkDeposit(txHash string, deposit *rtypes.DepositAsset) error {
 			"utxoForm", rtypes.IsUtxoAddress(addr))
 		return ErrInvalidDepositAddress
 	}
+	// The deposit address is the P2WSH derivation label and the registry key, both of which
+	// are case-sensitive raw bytes. chain33 canonicalizes eth-format addresses to lowercase
+	// (tx.From(), address.FormatEthAddress); a mixed-case spelling would derive a different
+	// script and key, so reject it instead of accepting an unreachable label.
+	if rtypes.CanonicalAddress(addr) != addr {
+		elog.Error("checkDeposit eth address not canonical lowercase", "txHash", txHash, "address", addr)
+		return ErrInvalidDepositAddress
+	}
 	if err := r.checkDepositDuplicate(txHash, deposit); err != nil {
 		return err
 	}
@@ -1466,7 +1474,9 @@ func (r *rgbx) checkUnlock(txHash string, unlock *rtypes.UnlockAsset) error {
 	}
 	// The refund goes to the ledger's owner and for the ledger's amount: both must be covered
 	// exactly by the signed payload.
-	if rec.GetOwner() != unlock.GetOwner() {
+	// Compare canonically: an eth-format owner accepts either spelling of the same account
+	// (btc/base58 stays exact); the refund recipient always comes from the ledger record.
+	if rtypes.CanonicalAddress(rec.GetOwner()) != rtypes.CanonicalAddress(unlock.GetOwner()) {
 		elog.Error("checkUnlock owner mismatch", "txHash", txHash, "symbol", symbol,
 			"burnTxHash", hex.EncodeToString(burnTxHash), "opID", hex.EncodeToString(opID),
 			"recordOwner", rec.GetOwner(), "payloadOwner", unlock.GetOwner())

@@ -94,13 +94,15 @@ func GetGuardianNodeAddrsString(state db.KV, title string) (string, error) {
 
 // IsGuardianAddress reports whether addr is one of the comma-separated guardian node
 // addresses. Compare whole addresses: a raw substring match would let a shorter address
-// match inside a longer one.
+// match inside a longer one. Eth-format addresses are compared in canonical lowercase form
+// (btc/base58 addresses stay exact).
 func IsGuardianAddress(guardianAddrs, addr string) bool {
 	if addr == "" {
 		return false
 	}
+	canonical := CanonicalAddress(addr)
 	for _, item := range strings.Split(guardianAddrs, ",") {
-		if strings.TrimSpace(item) == addr {
+		if CanonicalAddress(strings.TrimSpace(item)) == canonical {
 			return true
 		}
 	}

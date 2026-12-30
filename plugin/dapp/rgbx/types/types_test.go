@@ -81,3 +81,23 @@ func Test_IsKnownPrecision(t *testing.T) {
 	require.Greater(t, PrecisionUnknown, uint32(MaxPrecision))
 	require.Equal(t, uint32(8), BTCChainPrecision)
 }
+
+func TestCanonicalAddress(t *testing.T) {
+	const (
+		ethLower = "0x52908400098527886e0f7030069857d2e4169ee7"
+		ethMixed = "0x52908400098527886E0F7030069857D2E4169EE7"
+	)
+	require.Equal(t, ethLower, CanonicalAddress(ethLower))
+	require.Equal(t, ethLower, CanonicalAddress(ethMixed))
+	require.Equal(t, ethLower, CanonicalAddress("0X52908400098527886E0F7030069857D2E4169EE7"))
+	// btc/base58, utxo and arbitrary labels are returned verbatim.
+	for _, raw := range []string{
+		"1BoatSLRHtKNngkdXEeobR76b53LETtpyT",
+		"74503993e7c8d4280f6fbb99ae5aaa92231a1981a358e40f97e2b4f4dfbea13c:0",
+		"1OperatorAddress",
+		"0x1234",
+		"",
+	} {
+		require.Equal(t, raw, CanonicalAddress(raw), "raw=%q", raw)
+	}
+}

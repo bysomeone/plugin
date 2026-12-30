@@ -42,8 +42,12 @@ const (
 )
 
 // formatDepositScriptKey is the registry key of one user's deposit address.
+//
+// Key convention: canonical chain33 address spelling — eth-format addresses are lowercase,
+// btc/base58 addresses are kept verbatim (rtypes.CanonicalAddress). Registration (Exec) and
+// every lookup go through this function, so both sides always address the same key.
 func formatDepositScriptKey(userID string) []byte {
-	return []byte(depositScriptKeyPrefix + userID)
+	return []byte(depositScriptKeyPrefix + rtypes.CanonicalAddress(userID))
 }
 
 // formatDepositScriptIndexKey indexes a registration by (height, per-height sequence).
@@ -81,6 +85,9 @@ func (r *rgbx) depositScriptHeightCount(height int64) (int64, error) {
 // is left to Exec. The group pubkey must exist and be a valid compressed key: without it no
 // user address can be derived, so accepting the transaction would only fail later.
 func (r *rgbx) checkRegisterDepositScript(txHash, userID string) error {
+	// Chain33 eth addresses are canonical in lowercase (tx.From() already emits that form);
+	// normalize defensively so CheckTx and Exec agree on the key and derivation label.
+	userID = rtypes.CanonicalAddress(userID)
 	if userID == "" {
 		elog.Error("checkRegisterDepositScript empty user id", "txHash", txHash)
 		return ErrInvalidDepositScriptRequest
@@ -211,7 +218,9 @@ func (r *rgbx) deriveDepositScriptItem(userID string) (*rtypes.DepositScriptItem
 // claimable inside its transition window).
 func (r *rgbx) Exec_RegisterDepositScript(_ *rtypes.RegisterDepositScript, tx *types.Transaction, index int) (*types.Receipt, error) {
 	txHash := hex.EncodeToString(tx.Hash())
-	userID := tx.From()
+	// The registration key, the stored UserID and the P2WSH derivation label must all use the
+	// same canonical spelling: eth-format addresses are lowercase, btc/base58 stay verbatim.
+	userID := rtypes.CanonicalAddress(tx.From())
 	if userID == "" {
 		elog.Error("Exec_RegisterDepositScript empty user id", "txHash", txHash)
 		return nil, ErrInvalidDepositScriptRequest
@@ -303,7 +312,9 @@ func depositScriptReceipt(item *rtypes.DepositScriptItem, kvs []*types.KeyValue)
 // can tell "not bound yet" apart from an error, and never show an address the bridge has
 // not been told about.
 func (r *rgbx) Query_GetDepositAddress(req *types.ReqString) (*rtypes.DepositScriptItem, error) {
-	userID := req.GetData()
+	// Normalize at the query boundary so any spelling of an eth-format address resolves to
+	// the canonical (lowercase) registration key; btc/base58 addresses are untouched.
+	userID := rtypes.CanonicalAddress(req.GetData())
 	if userID == "" {
 		return nil, types.ErrInvalidParam
 	}
@@ -321,7 +332,8 @@ func (r *rgbx) Query_GetDepositAddress(req *types.ReqString) (*rtypes.DepositScr
 // generation. It reads the archived per-generation record when the head item has already
 // moved to a newer generation; missing registrations return types.ErrNotFound.
 func (r *rgbx) Query_GetDepositAddressByGeneration(req *rtypes.ReqDepositAddressGeneration) (*rtypes.DepositScriptItem, error) {
-	userID := req.GetUserID()
+	// Same canonical eth spelling as Query_GetDepositAddress.
+	userID := rtypes.CanonicalAddress(req.GetUserID())
 	if userID == "" {
 		return nil, types.ErrInvalidParam
 	}

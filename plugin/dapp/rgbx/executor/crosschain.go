@@ -45,10 +45,10 @@ func dkgGuardiansComplete(rec *dkgConfirmations, liveGuardianAddrs string) bool 
 	}
 	committed := make(map[string]struct{}, len(rec.Addrs))
 	for _, addr := range rec.Addrs {
-		committed[strings.TrimSpace(addr)] = struct{}{}
+		committed[rtypes.CanonicalAddress(strings.TrimSpace(addr))] = struct{}{}
 	}
 	for _, guardian := range rec.Guardians {
-		if _, ok := committed[strings.TrimSpace(guardian)]; !ok {
+		if _, ok := committed[rtypes.CanonicalAddress(strings.TrimSpace(guardian))]; !ok {
 			return false
 		}
 	}

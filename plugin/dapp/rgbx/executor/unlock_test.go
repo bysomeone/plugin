@@ -576,3 +576,32 @@ func Test_rgbx_unlockAfterRejectedConfirmRefundsFullAmount(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, withdrawFinalReleased, value)
 }
+
+// Test_rgbx_checkUnlock_EthOwnerSpelling pins the canonical owner comparison: an eth-format
+// ledger owner (stored lowercase from tx.From()) matches an Unlock payload carrying the
+// EIP-55 spelling of the same account; a different account is still rejected.
+func Test_rgbx_checkUnlock_EthOwnerSpelling(t *testing.T) {
+	const (
+		ethLower = "0x52908400098527886e0f7030069857d2e4169ee7"
+		ethMixed = "0x52908400098527886E0F7030069857D2E4169EE7"
+	)
+	f := newUnlockFixture(t)
+	symbol := ensureCrossChainSymbol(unlockTestSymbol)
+	opID, err := rtypes.BurnOperationID(symbol, f.burnHash)
+	require.NoError(t, err)
+	rec := &rtypes.OperationRecord{}
+	require.NoError(t, readDB(f.state, formatOperationRecordKey(opID), rec))
+	rec.Owner = ethLower
+	require.NoError(t, f.state.Set(formatOperationRecordKey(opID), types.Encode(rec)))
+
+	msg := cloneUnlock(t, f.priv, f.msg)
+	msg.Owner = ethMixed
+	msg.UnlockSig = signUnlockMsg(t, f.priv, msg)
+	require.NoError(t, f.r.checkUnlock("tx", msg))
+
+	// A different account spelling is still a mismatch.
+	bad := cloneUnlock(t, f.priv, f.msg)
+	bad.Owner = "0xdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdb"
+	bad.UnlockSig = signUnlockMsg(t, f.priv, bad)
+	require.ErrorIs(t, f.r.checkUnlock("tx", bad), ErrOperationOwnerMismatch)
+}

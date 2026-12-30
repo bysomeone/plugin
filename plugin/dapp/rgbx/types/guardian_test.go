@@ -73,3 +73,14 @@ func TestGetGuardianNodeAddrs(t *testing.T) {
 		require.False(t, IsGuardianAddress(joined, ""))
 	})
 }
+
+func TestIsGuardianAddress_EthCaseNormalized(t *testing.T) {
+	const (
+		ethLower = "0x52908400098527886e0f7030069857d2e4169ee7"
+		ethMixed = "0x52908400098527886E0F7030069857D2E4169EE7"
+	)
+	require.True(t, IsGuardianAddress(ethMixed, ethLower))
+	require.True(t, IsGuardianAddress(ethLower, ethMixed))
+	// Non-eth addresses keep exact, case-sensitive comparison.
+	require.False(t, IsGuardianAddress("OperatorAddress", "operatoraddress"))
+}

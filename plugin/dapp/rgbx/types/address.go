@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/33cn/chain33/common/address"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 )
 
@@ -57,4 +58,19 @@ func IsUtxoAddress(addr string) bool {
 		return true
 	}
 	return false
+}
+
+// CanonicalAddress returns the canonical spelling of a chain33 address string used as a
+// state key, registry key or comparison operand: eth-format addresses (0x...) are lowercased
+// (chain33's address.FormatEthAddress convention), all other formats (btc/base58, utxo forms,
+// arbitrary labels) are returned unchanged.
+//
+// Note: the frozen P2WSH derivation functions (DeriveDepositPkScript and friends) hash the raw
+// userID bytes and never normalize. Callers must pass an already-canonical userID; eth-format
+// deposit labels are always the lowercase form produced by tx.From().
+func CanonicalAddress(addr string) string {
+	if address.IsEthAddress(addr) {
+		return address.FormatEthAddress(addr)
+	}
+	return addr
 }

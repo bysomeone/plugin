@@ -218,8 +218,9 @@ func crossChainGenerationQueryItem(info *rtypes.CrossChainInfo, gen *rtypes.Cros
 }
 
 // formatDepositScriptGenerationKey stores the immutable registration of (generation, userID).
+// Same key convention as formatDepositScriptKey: eth-format addresses lowercase, btc verbatim.
 func formatDepositScriptGenerationKey(generation uint64, userID string) []byte {
-	return []byte(depositScriptKeyPrefix + "gen-" + itoaUint64(generation) + "-" + userID)
+	return []byte(depositScriptKeyPrefix + "gen-" + itoaUint64(generation) + "-" + rtypes.CanonicalAddress(userID))
 }
 
 // itoaUint64 is a small dependency-free decimal formatter.

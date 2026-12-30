@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/33cn/chain33/common/address"
 	"github.com/33cn/chain33/common/db"
 	"github.com/33cn/chain33/system/dapp"
 	"github.com/33cn/chain33/types"
@@ -112,6 +111,10 @@ func formatCrossChainInfoKey(symbol string) []byte {
 // ErrDepositGenerationAmbiguous 拒绝，金额不同则由本键区分。txid 仍是交易的规范身份（不随
 // TxData 编码变化）。
 func formatDepositUsedTxIDKey(txID []byte, depositAddr string, amount int64) []byte {
+	// The address field is part of the key identity: normalize eth-format addresses to their
+	// canonical lowercase spelling (btc/base58 stay verbatim) so every caller addresses the
+	// same key for the same deposit address regardless of input casing.
+	depositAddr = rtypes.CanonicalAddress(depositAddr)
 	// Length-prefixed field encoding keeps the three identity fields unambiguous
 	// (no concatenation collisions between a txid/address/amount split). The result is
 	// a fixed-length key (32-byte sha256), so key length cannot leak or grow with input.
@@ -343,8 +346,10 @@ func formatPendingTxHashKey(txHash []byte) []byte {
 	return append([]byte(pendingTxByHashPrefix), txHash...)
 }
 
+// formatPendingTxFromKey indexes local pending records by sender. Key convention is the
+// canonical chain33 address spelling: eth-format addresses lowercase, btc/base58 verbatim.
 func formatPendingTxFromKey(fromAddr string) []byte {
-	return append([]byte(pendingTxByFromPrefix), address.FormatAddrKey(fromAddr)...)
+	return append([]byte(pendingTxByFromPrefix), rtypes.CanonicalAddress(fromAddr)...)
 }
 
 // ErrTxStatePayloadEmpty the consensus tx-state record exists but carries no action payload.
